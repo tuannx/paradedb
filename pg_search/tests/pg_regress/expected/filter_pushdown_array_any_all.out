@@ -1,0 +1,200 @@
+-- =====================================================================
+-- Issue #7737: Filter pushdown for <value> <op> ANY/ALL(<array column>)
+-- =====================================================================
+-- Verifies that:
+--   1. <value> <range op> ANY(<array>) flips the operator when operands
+--      are swapped (e.g. `5 < ANY(ia)` pushes down `ia > 5`, not `ia < 5`).
+--   2. <value> <op> ALL(<array>) and <value> <> ANY(<array>) are not
+--      pushed down to the index, preserving PostgreSQL semantics on
+--      multi-element, empty, and NULL-containing arrays.
+CREATE EXTENSION IF NOT EXISTS pg_search CASCADE;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE array_ops_7737 (
+    id int PRIMARY KEY,
+    ia int[]
+);
+INSERT INTO array_ops_7737 VALUES
+    (1, '{1}'),
+    (2, '{5}'),
+    (3, '{1,9}'),
+    (4, '{5,9}'),
+    (5, '{}'),
+    (6, '{1,NULL}'),
+    (7, '{9,NULL}'),
+    (8, NULL);
+CREATE INDEX array_ops_7737_idx ON array_ops_7737 USING paradedb (id, ia);
+-- =====================================================================
+-- Test 1: Range operators with ANY(<array>) flip the operator
+-- =====================================================================
+EXPLAIN (FORMAT TEXT, COSTS OFF, TIMING OFF)
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 < ANY(ia) ORDER BY id;
+                                                                               QUERY PLAN                                                                               
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: id
+   ->  Custom Scan (ParadeDB Base Scan) on array_ops_7737
+         Table: array_ops_7737
+         Index: array_ops_7737_idx
+         Exec Method: ColumnarExecState
+         Columnar: id
+         Scores: false
+         Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"all":{"field":"id"}}}},{"range":{"field":"ia","lower_bound":{"excluded":5},"upper_bound":null}}]}}
+(9 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 < ANY(ia) ORDER BY id;
+ id 
+----
+  3
+  4
+  7
+(3 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 <= ANY(ia) ORDER BY id;
+ id 
+----
+  2
+  3
+  4
+  7
+(4 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 > ANY(ia) ORDER BY id;
+ id 
+----
+  1
+  3
+  6
+(3 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 >= ANY(ia) ORDER BY id;
+ id 
+----
+  1
+  2
+  3
+  4
+  6
+(5 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 = ANY(ia) ORDER BY id;
+ id 
+----
+  2
+  4
+(2 rows)
+
+-- Native Postgres parity for ANY
+SET paradedb.enable_custom_scan = off;
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 < ANY(ia) ORDER BY id;
+ id 
+----
+  3
+  4
+  7
+(3 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 <= ANY(ia) ORDER BY id;
+ id 
+----
+  2
+  3
+  4
+  7
+(4 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 > ANY(ia) ORDER BY id;
+ id 
+----
+  1
+  3
+  6
+(3 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 >= ANY(ia) ORDER BY id;
+ id 
+----
+  1
+  2
+  3
+  4
+  6
+(5 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 = ANY(ia) ORDER BY id;
+ id 
+----
+  2
+  4
+(2 rows)
+
+SET paradedb.enable_custom_scan = on;
+-- =====================================================================
+-- Test 2: ALL(<array>) and <> ANY(<array>) must not be pushed down
+-- =====================================================================
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 = ALL(ia) ORDER BY id;
+ id 
+----
+  2
+  5
+(2 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 < ALL(ia) ORDER BY id;
+ id 
+----
+  5
+(1 row)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 <> ANY(ia) ORDER BY id;
+ id 
+----
+  1
+  3
+  4
+  6
+  7
+(5 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND NOT (5 < ANY(ia)) ORDER BY id;
+ id 
+----
+  1
+  2
+  5
+(3 rows)
+
+-- Native Postgres parity for ALL and <> ANY
+SET paradedb.enable_custom_scan = off;
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 = ALL(ia) ORDER BY id;
+ id 
+----
+  2
+  5
+(2 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 < ALL(ia) ORDER BY id;
+ id 
+----
+  5
+(1 row)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND 5 <> ANY(ia) ORDER BY id;
+ id 
+----
+  1
+  3
+  4
+  6
+  7
+(5 rows)
+
+SELECT id FROM array_ops_7737 WHERE id @@@ pdb.all() AND NOT (5 < ANY(ia)) ORDER BY id;
+ id 
+----
+  1
+  2
+  5
+(3 rows)
+
+SET paradedb.enable_custom_scan = on;
+-- Cleanup
+DROP TABLE array_ops_7737 CASCADE;

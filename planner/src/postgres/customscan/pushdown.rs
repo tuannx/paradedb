@@ -283,7 +283,8 @@ pub unsafe fn try_build_pushdown_qual(
 
     // If <field> is an array, 'literal' = ANY(<field>) puts the value on the lhs.
     // In all other pushdown scenarios, the value is on the rhs.
-    let (maybe_field, maybe_value, field_is_array) = if is_a(lhs, T_Const)
+    let (maybe_field, maybe_value, field_is_array) = if matches!(opexpr, OpExpr::Array(_))
+        && is_a(lhs, T_Const)
         && nodecast!(Var, rhs)
             .is_some_and(|var| unsafe { pgrx::type_is_array!((*var).vartype) })
     {
@@ -303,6 +304,18 @@ pub unsafe fn try_build_pushdown_qual(
 
     match lookup_operator(opexpr.opno()) {
         Some(pgsearch_operator) => {
+            // For `<const> <op> ANY/ALL(<array>)`, Tantivy checks whether any
+            // element matches: decline `ALL` and `<>`, and flip range operators
+            // when swapping operands (`5 < ANY(ia)` -> `ia > 5`).
+            let pgsearch_operator = if field_is_array {
+                if opexpr.use_or() != Some(true) || pgsearch_operator.is_neq() {
+                    return None;
+                }
+                pgsearch_operator.flip()
+            } else {
+                pgsearch_operator
+            };
+
             // can't push down tokenized text (but NumericBytes fields are untokenized decimal-bytes)
             if (search_field.is_text() || opexpr.is_text_binary())
                 && !search_field.is_keyword()
@@ -456,7 +469,7 @@ unsafe fn make_opexpr(
         args.push(operator.cast());
         args.push(value.cast());
 
-        if matches!(orig_opexor, OpExpr::Array(_)) {
+        if matches!(orig_opexor, OpExpr::Array(_)) && !field_is_array {
             let conjunction_mode = !orig_opexor.use_or().unwrap(); // invert meaning for `conjunction` (which would be AND)
             let use_or = pg_sys::makeBoolConst(conjunction_mode, false);
             args.push(use_or.cast());

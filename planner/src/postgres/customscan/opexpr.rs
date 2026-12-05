@@ -35,6 +35,7 @@ pub trait TantivyOperatorExt {
     fn is_range(&self) -> bool;
     fn is_eq(&self) -> bool;
     fn is_neq(&self) -> bool;
+    fn flip(&self) -> TantivyOperator;
     fn collation_operation(&self) -> CollationOperation;
 }
 
@@ -49,6 +50,16 @@ impl TantivyOperatorExt for TantivyOperator {
 
     fn is_neq(&self) -> bool {
         *self == "<>"
+    }
+
+    fn flip(&self) -> TantivyOperator {
+        match *self {
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            ">=" => "<=",
+            other => other,
+        }
     }
 
     /// The text semantic a pushdown of this operator has to preserve.
