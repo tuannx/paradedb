@@ -989,7 +989,7 @@ impl CustomScan for BaseScan {
             // Predicates implied by the partial index predicate are never evaluated, so they
             // can't leak.
             let filtered_restrict_info =
-                filter_implied_predicates(paradedb_index.rd_indpred, &restrict_info);
+                filter_implied_predicates(paradedb_index.rd_indpred, rti, &restrict_info);
 
             // SECURITY: keep leaky clauses out of the scan; they run in `plan.qual` instead.
             let (pushable_restrict_info, mut deferred_plan_quals) = split_leaky_quals(
@@ -1064,7 +1064,7 @@ impl CustomScan for BaseScan {
                 None => return None,
             };
 
-            if missing_partial_index_predicate(paradedb_index.rd_indpred, &restrict_info) {
+            if missing_partial_index_predicate(paradedb_index.rd_indpred, rti, &restrict_info) {
                 return None;
             }
 
