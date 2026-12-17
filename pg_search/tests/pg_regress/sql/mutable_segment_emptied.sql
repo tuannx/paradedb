@@ -17,13 +17,7 @@ CREATE TABLE emptied (
 -- The first rows go to a sealed segment, the last one to a mutable segment of its own.
 SET paradedb.global_mutable_segment_rows TO 0;
 
-CREATE INDEX emptied_idx ON emptied USING paradedb (id, name, color)
-WITH (
-    text_fields = '{
-        "name": {"tokenizer": {"type": "keyword"}, "fast": true},
-        "color": {"tokenizer": {"type": "keyword"}, "fast": true}
-    }'
-);
+CREATE INDEX emptied_idx ON emptied USING paradedb (id, (name::pdb.literal), (color::pdb.literal));
 
 INSERT INTO emptied (name, color, note)
 SELECT 'bob', 'blue', 'row ' || g FROM generate_series(1, 5) g;
@@ -34,7 +28,7 @@ INSERT INTO emptied (name, color, note) VALUES ('alice', 'red', 'the one that go
 DELETE FROM emptied WHERE name = 'alice';
 VACUUM emptied;
 
-SELECT mutable, num_docs, num_deleted FROM paradedb.index_info('emptied_idx') ORDER BY mutable;
+SELECT mutable, num_docs, num_deleted FROM pdb.index_info('emptied_idx') ORDER BY mutable;
 
 -- Served from the index alone.
 EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
@@ -58,11 +52,11 @@ ALTER INDEX emptied_idx SET (background_layer_sizes = '0', layer_sizes = '0');
 -- Retire an immutable segment after deletions across multiple VACUUMs.
 DELETE FROM emptied WHERE id = 1;
 VACUUM emptied;
-SELECT mutable, num_docs, num_deleted FROM paradedb.index_info('emptied_idx');
+SELECT mutable, num_docs, num_deleted FROM pdb.index_info('emptied_idx');
 
 DELETE FROM emptied;
 VACUUM emptied;
-SELECT count(*) FROM paradedb.index_info('emptied_idx', true);
+SELECT count(*) FROM pdb.index_info('emptied_idx', true);
 SELECT count(*) FROM emptied WHERE name @@@ 'bob';
 
 -- Repeated mutable flushes must reclaim the immutable segments they replace.
@@ -75,7 +69,7 @@ VACUUM emptied;
 UPDATE emptied SET name = 'david';
 VACUUM emptied;
 
-SELECT mutable, num_docs, num_deleted FROM paradedb.index_info('emptied_idx', true);
+SELECT mutable, num_docs, num_deleted FROM pdb.index_info('emptied_idx', true);
 SELECT count(*) FROM emptied WHERE name @@@ 'david';
 
 -- VACUUM must reuse reclaimed pages even without an assigned transaction ID.
@@ -99,10 +93,10 @@ WITH (mutable_segment_rows = 2, layer_sizes = '0', background_layer_sizes = '0')
 INSERT INTO vacuum_mutables VALUES (1, 'red fox'), (2, 'blue dog');
 INSERT INTO vacuum_mutables VALUES (3, 'red dog');
 INSERT INTO vacuum_mutables VALUES (4, 'red cat');
-SELECT mutable, num_docs FROM paradedb.index_info('vacuum_mutables_idx') ORDER BY num_docs;
+SELECT mutable, num_docs FROM pdb.index_info('vacuum_mutables_idx') ORDER BY num_docs;
 DELETE FROM vacuum_mutables WHERE id = 2;
 VACUUM vacuum_mutables;
-SELECT mutable, num_docs FROM paradedb.index_info('vacuum_mutables_idx', true);
+SELECT mutable, num_docs FROM pdb.index_info('vacuum_mutables_idx', true);
 SELECT id FROM vacuum_mutables WHERE message @@@ 'red' ORDER BY id;
 
 TRUNCATE vacuum_mutables;
@@ -111,7 +105,7 @@ INSERT INTO vacuum_mutables VALUES (3, 'red dog');
 INSERT INTO vacuum_mutables VALUES (4, 'red cat');
 DELETE FROM vacuum_mutables WHERE id <= 3;
 VACUUM vacuum_mutables;
-SELECT mutable, num_docs FROM paradedb.index_info('vacuum_mutables_idx', true);
+SELECT mutable, num_docs FROM pdb.index_info('vacuum_mutables_idx', true);
 SELECT id FROM vacuum_mutables WHERE message @@@ 'red' ORDER BY id;
 
 TRUNCATE vacuum_mutables;
@@ -120,6 +114,6 @@ INSERT INTO vacuum_mutables VALUES (3, 'red dog');
 INSERT INTO vacuum_mutables VALUES (4, 'red cat');
 DELETE FROM vacuum_mutables;
 VACUUM vacuum_mutables;
-SELECT count(*) FROM paradedb.index_info('vacuum_mutables_idx', true);
+SELECT count(*) FROM pdb.index_info('vacuum_mutables_idx', true);
 SELECT count(*) FROM vacuum_mutables WHERE message @@@ 'red';
 DROP TABLE vacuum_mutables;

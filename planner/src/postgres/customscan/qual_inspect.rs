@@ -29,21 +29,46 @@ use crate::postgres::customscan::pushdown::{PushdownField, try_build_pushdown_qu
 use crate::postgres::customscan::{operator_oid, score_funcoids};
 use crate::postgres::deparse::deparse_expr;
 use crate::postgres::index::{any_leaf_partition_index, is_partitioned_index};
-use crate::postgres::node::NodeExt;
+use crate::postgres::node::{NodeExt, WalkControl};
 use crate::postgres::pdb_owned_value::PdbOwnedValue;
 use crate::postgres::rel::PgSearchRelation;
-use crate::postgres::search_operator_relations::top_parent;
+use crate::postgres::search_operator_relations::{top_parent, translate_ancestor_expression};
 use crate::postgres::utils::strip_relabel;
 use crate::query::SearchQueryInput;
 use crate::query::heap_field_filter::HeapFieldFilter;
 use crate::query::pdb_query::pdb;
 use crate::schema::SearchIndexSchemaQueryExt;
 use pg_sys::BoolExprType;
+use pg_sys::NullTestType::IS_NOT_NULL;
+use pg_sys::{AttrNumber, Index, PlannerInfo, RestrictInfo};
 use pgrx::pg_sys::panic::ErrorReport;
-use pgrx::{
-    FromDatum, IntoDatum, PgList, PgLogLevel, PgSqlErrorCode, function_name, pg_guard, pg_sys,
-};
+use pgrx::{FromDatum, IntoDatum, PgList, PgLogLevel, PgSqlErrorCode, function_name, pg_sys};
 use std::ops::Bound;
+
+/// Matches an ordinary `IS NOT NULL` restriction on the searched vector column.
+///
+/// # Safety
+/// `ri` and `root` must point to live planner state for the same query.
+pub unsafe fn is_vector_not_null(
+    ri: *mut RestrictInfo,
+    root: *mut PlannerInfo,
+    rti: Index,
+    vector_attno: AttrNumber,
+) -> bool {
+    let Some(test) = nodecast!(NullTest, (*ri).clause) else {
+        return false;
+    };
+    let Some(var) = nodecast!(Var, (*test).arg) else {
+        return false;
+    };
+    // Policy quals can guard other heap filters.
+    (*ri).security_level >= (*root).qual_security_level
+        && (*test).nulltesttype == IS_NOT_NULL
+        && !(*test).argisrow
+        && (*var).varno as Index == rti
+        && (*var).varlevelsup == 0
+        && (*var).varattno == vector_attno
+}
 
 #[derive(Debug, Clone)]
 pub enum Qual {
@@ -317,6 +342,21 @@ impl Qual {
                 .without_heap_exprs()
                 .map(|inner| Qual::Security(Box::new(inner))),
             other => Some(other),
+        }
+    }
+
+    /// The vector scan already skips rows with a NULL value in the searched column,
+    /// so an explicit `embedding IS NOT NULL` check is redundant.
+    pub fn elide_ann_null_tests(&mut self, null_tests: &[*mut pg_sys::Node]) {
+        let is_redundant = |qual: &Self| matches!(qual, Self::HeapExpr { expr_node, .. } if null_tests.contains(expr_node));
+        if let Self::And(conjuncts) = self {
+            let original_len = conjuncts.len();
+            conjuncts.retain(|qual| !is_redundant(qual));
+            if conjuncts.len() < original_len && conjuncts.len() <= 1 {
+                *self = conjuncts.pop().unwrap_or(Self::All);
+            }
+        } else if is_redundant(self) {
+            *self = Self::All;
         }
     }
 
@@ -728,7 +768,10 @@ impl From<&Qual> for SearchQueryInput {
 pub use storage::postgres::deparse::PlannerContext;
 
 #[derive(Default)]
-pub struct QualExtractState {
+pub struct QualExtractState<'a> {
+    /// Null tests that may be represented as heap expressions pending the ANN path decision.
+    pub ann_null_tests: &'a [*mut pg_sys::Node],
+
     /// Set whenever a predicate is evaluated via Tantivy in any form — an indexed
     /// pushdown, a search operator, or a heap-filtered expression that still rides
     /// along on the Tantivy scan. It is a diagnostic/logic marker and, on its own,
@@ -752,27 +795,6 @@ pub struct QualExtractState {
 /// Check if a clause contains node types that extract_quals cannot handle
 /// (e.g., SubPlan from RLS policies) and thus needs plan.qual evaluation.
 pub fn is_subplan(node: *mut pg_sys::Node, root: *mut pg_sys::PlannerInfo) -> bool {
-    #[pg_guard]
-    unsafe extern "C-unwind" fn walker(
-        node: *mut pg_sys::Node,
-        _data: *mut core::ffi::c_void,
-    ) -> bool {
-        if node.is_null() {
-            return false;
-        }
-        match (*node).type_ {
-            pg_sys::NodeTag::T_SubPlan | pg_sys::NodeTag::T_AlternativeSubPlan => true,
-            // RestrictInfo is a planner node, not an expression node, so
-            // expression_tree_walker doesn't know how to handle it. Unwrap
-            // to the inner clause before recursing.
-            pg_sys::NodeTag::T_RestrictInfo => {
-                let ri = node as *mut pg_sys::RestrictInfo;
-                walker((*ri).clause.cast(), _data)
-            }
-            _ => pg_sys::expression_tree_walker(node, Some(walker), std::ptr::null_mut()),
-        }
-    }
-
     if node.is_null() {
         return false;
     }
@@ -801,7 +823,12 @@ pub fn is_subplan(node: *mut pg_sys::Node, root: *mut pg_sys::PlannerInfo) -> bo
         }
     }
 
-    unsafe { walker(node, std::ptr::null_mut()) }
+    inner.any(|node| unsafe {
+        matches!(
+            (*node).type_,
+            pg_sys::NodeTag::T_SubPlan | pg_sys::NodeTag::T_AlternativeSubPlan
+        )
+    })
 }
 
 /// Whether a WHERE clause can be pushed into the scan without breaking RLS ordering.
@@ -945,24 +972,16 @@ unsafe fn parent_clause(
         return None;
     }
     let rel = |rti: pg_sys::Index| unsafe { *(*root).simple_rel_array.add(rti as usize) };
-    let (child, parent) = (rel(rti), rel(parent_rti));
-    if child.is_null() || parent.is_null() {
+    let parent = rel(parent_rti);
+    if parent.is_null() {
         return None;
     }
     unsafe { PgList::<pg_sys::RestrictInfo>::from_pg((*parent).baserestrictinfo) }
         .iter_ptr()
         .find(|&parent_ri| unsafe {
             let clause = (*parent_ri).clause.cast();
-            #[cfg(feature = "pg15")]
-            let translated = pg_sys::adjust_appendrel_attrs_multilevel(
-                root,
-                clause,
-                (*child).relids,
-                (*parent).relids,
-            );
-            #[cfg(not(feature = "pg15"))]
-            let translated = pg_sys::adjust_appendrel_attrs_multilevel(root, clause, child, parent);
-            pg_sys::equal(translated.cast(), ri.clause.cast())
+            translate_ancestor_expression(root, clause, parent_rti, rti)
+                .is_some_and(|translated| pg_sys::equal(translated.cast(), ri.clause.cast()))
         })
 }
 
@@ -980,6 +999,8 @@ pub fn extract_quals(
     if node.is_null() {
         return None;
     }
+
+    unsafe { pg_sys::check_stack_depth() };
 
     if let Some(predicate) = unsafe { SearchPredicate::from_node(node) } {
         return unsafe {
@@ -1211,7 +1232,7 @@ pub fn extract_quals(
             let nulltest = unsafe { nodecast!(NullTest, node) }?;
             // Generic plans keep optional-filter guards as parameter expressions,
             // which can include casts. Evaluate them at execution like OpExpr predicates.
-            if unsafe { (*nulltest).arg.contains_param() } {
+            if state.ann_null_tests.contains(&node) || unsafe { (*nulltest).arg.contains_param() } {
                 state.uses_heap_expr = true;
                 state.uses_tantivy_to_query = true;
                 return Some(Qual::HeapExpr {
@@ -1777,29 +1798,17 @@ pub fn collect_implicit_and_conjuncts(
     node: *mut pg_sys::Node,
     conjuncts: &mut Vec<*mut pg_sys::Node>,
 ) {
-    if node.is_null() {
-        return;
-    }
-
-    if unsafe { (*node).type_ } == pg_sys::NodeTag::T_List {
-        let list = unsafe { PgList::<pg_sys::Node>::from_pg(node.cast::<pg_sys::List>()) };
-        for item in list.iter_ptr() {
-            collect_implicit_and_conjuncts(item, conjuncts);
+    node.walk(|node| unsafe {
+        if (*node).type_ == pg_sys::NodeTag::T_List
+            || nodecast!(BoolExpr, node)
+                .is_some_and(|expr| (*expr).boolop == BoolExprType::AND_EXPR)
+        {
+            WalkControl::Continue
+        } else {
+            conjuncts.push(node);
+            WalkControl::SkipChildren
         }
-        return;
-    }
-
-    if let Some(bool_expr) = unsafe { nodecast!(BoolExpr, node) }
-        && unsafe { (*bool_expr).boolop } == pg_sys::BoolExprType::AND_EXPR
-    {
-        let args = unsafe { PgList::<pg_sys::Node>::from_pg((*bool_expr).args) };
-        for arg in args.iter_ptr() {
-            collect_implicit_and_conjuncts(arg, conjuncts);
-        }
-        return;
-    }
-
-    conjuncts.push(node);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1946,6 +1955,7 @@ fn simplify_join_clause_for_relation(
         return None;
     }
 
+    unsafe { pg_sys::check_stack_depth() };
     match unsafe { (*node).type_ } {
         pg_sys::NodeTag::T_OpExpr => unsafe { simplify_node_for_relation(node, current_rti) },
 

@@ -21,14 +21,9 @@ use tests::fixtures::*;
 
 fn direct_reads(index: &str) -> Vec<String> {
     vec![
-        format!("SELECT * FROM paradedb.index_info({index})"),
-        format!("SELECT * FROM paradedb.index_info({index}, true)"),
+        format!("SELECT * FROM pdb.index_info({index})"),
+        format!("SELECT * FROM pdb.index_info({index}, true)"),
         format!("SELECT * FROM pdb.index_segments({index})"),
-        format!(
-            r#"SELECT paradedb.aggregate(
-                {index}, paradedb.all(),
-                '{{"emails":{{"terms":{{"field":"email","size":100}}}}}}')"#
-        ),
     ]
 }
 
@@ -70,8 +65,7 @@ fn standalone_index_maintenance_follows_reindex_permissions(mut conn: PgConnecti
     .execute(&mut conn);
     let (version,) =
         "SELECT current_setting('server_version_num')::integer".fetch_one::<(i32,)>(&mut conn);
-    let query =
-        "SELECT count(*) FROM paradedb.merge_lock_garbage_collect('index_maintenance.docs_idx')";
+    let query = "SELECT count(*) FROM pdb.merge_lock_garbage_collect('index_maintenance.docs_idx')";
 
     // Permission errors abort a transaction; savepoints keep each probe independent.
     let denied = |conn: &mut PgConnection, query: &str| {
@@ -201,12 +195,6 @@ fn standalone_index_reads_enforce_permissions(mut conn: PgConnection) {
     for query in by_name.iter().chain(&by_oid) {
         query.execute(&mut conn);
     }
-    let (result,) = format!(
-        r#"SELECT paradedb.aggregate({oid}::regclass, paradedb.all(),
-            '{{"emails":{{"terms":{{"field":"email","size":100}}}}}}')"#
-    )
-    .fetch_one::<(serde_json::Value,)>(&mut conn);
-    assert_eq!(result["emails"]["buckets"][0]["key"], "private@example.com");
     "RESET ROLE".execute(&mut conn);
 
     // Numeric OIDs bypass name resolution, but must not bypass schema USAGE.
@@ -277,7 +265,7 @@ fn partitioned_index_metadata_checks_the_requested_table(mut conn: PgConnection)
         .fetch_one::<(i64,)>(&mut conn);
     let metadata = |oid| {
         vec![
-            format!("SELECT sum(num_docs)::bigint FROM paradedb.index_info({oid}::regclass)"),
+            format!("SELECT sum(num_docs)::bigint FROM pdb.index_info({oid}::regclass)"),
             format!("SELECT sum(num_docs)::bigint FROM pdb.index_segments({oid}::regclass)"),
         ]
     };

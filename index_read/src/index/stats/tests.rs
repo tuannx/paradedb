@@ -15,16 +15,19 @@
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 #[pgrx::pg_schema]
 mod tests {
+    use std::cmp::Ordering;
     use std::ops::Bound;
     use std::sync::Arc;
 
     use pgrx::prelude::*;
     use tantivy::index::SegmentId;
+    use tantivy::schema::Field;
 
     use super::super::*;
     use crate::api::FieldName;
     use crate::index::mvcc::MvccSatisfies;
     use crate::index::reader::index::SearchIndexReader;
+    use crate::postgres::pdb_owned_value::PdbOwnedValue;
     use crate::postgres::rel::PgSearchRelation;
     use crate::query::SearchQueryInput;
     use crate::scan::range_partitioning::RangePartitioning;
@@ -153,13 +156,14 @@ mod tests {
     /// them at commit, so the surviving segment's statistics come from the merge path.
     #[pg_test]
     fn merge_recomputes_empirical_stats() {
+        // The rows need more than two times the 16 MB budget, so the commit merges three segments.
         Spi::run(
             r#"
             CREATE TABLE stats_merge (id BIGSERIAL PRIMARY KEY, tenant_id BIGINT, name TEXT);
             INSERT INTO stats_merge (tenant_id, name)
             SELECT (i * 7919) % 4,
                    (SELECT string_agg(md5((i * 32 + j)::text), ' ') FROM generate_series(1, 32) j)
-            FROM generate_series(1, 24000) i;
+            FROM generate_series(1, 8000) i;
             SET max_parallel_maintenance_workers = 0;
             SET maintenance_work_mem = '16MB';
             CREATE INDEX stats_merge_idx ON stats_merge USING paradedb (id, tenant_id, name)
@@ -173,7 +177,7 @@ mod tests {
         let id = stats[0].empirical(field).unwrap().unwrap();
         assert_eq!(
             (id.min, id.max),
-            (PdbOwnedValue::I64(1), PdbOwnedValue::I64(24000))
+            (PdbOwnedValue::I64(1), PdbOwnedValue::I64(8000))
         );
     }
 
@@ -308,13 +312,14 @@ mod tests {
     /// `finish_partition` merges them: the merged segment must keep the partition's box.
     #[pg_test]
     fn partition_merge_keeps_logical_bounds() {
+        // Each partition gets half of the rows. They need more than two times the writer budget.
         Spi::run(
             r#"
             CREATE TABLE stats_partition_merge (id BIGSERIAL PRIMARY KEY, tenant_id BIGINT, name TEXT);
             INSERT INTO stats_partition_merge (tenant_id, name)
             SELECT (i * 7919) % 4,
                    (SELECT string_agg(md5((i * 32 + j)::text), ' ') FROM generate_series(1, 32) j)
-            FROM generate_series(1, 24000) i;
+            FROM generate_series(1, 12000) i;
             SET max_parallel_maintenance_workers = 0;
             SET maintenance_work_mem = '16MB';
             CREATE INDEX stats_partition_merge_idx ON stats_partition_merge USING paradedb (id, tenant_id, name)
@@ -486,11 +491,10 @@ mod tests {
         // layer by a third over. Five near-equal segments fill 3.4 layers only with the fifth one
         // in, so one candidate takes them all. Background layers would hand the merge to a worker
         // that cannot see this transaction's segments.
-        let largest: i64 = Spi::get_one(
-            "SELECT max(byte_size)::bigint FROM paradedb.index_info('stats_unboxed_idx');",
-        )
-        .unwrap()
-        .unwrap();
+        let largest: i64 =
+            Spi::get_one("SELECT max(byte_size)::bigint FROM pdb.index_info('stats_unboxed_idx');")
+                .unwrap()
+                .unwrap();
         Spi::run(&format!(
             "ALTER INDEX stats_unboxed_idx SET (layer_sizes = '{}', background_layer_sizes = '0');",
             largest * 17 / 5
@@ -604,9 +608,9 @@ mod tests {
         Spi::run(
             r#"
             CREATE TABLE stats_text_norm (id BIGSERIAL PRIMARY KEY, name TEXT);
-            CREATE INDEX stats_text_norm_idx ON stats_text_norm USING paradedb (id, name)
-                WITH (target_segment_count = 8, background_layer_sizes = '0',
-                      text_fields = '{"name": {"tokenizer": {"type": "keyword"}, "fast": true, "normalizer": "lowercase"}}');
+            CREATE INDEX stats_text_norm_idx ON stats_text_norm USING paradedb
+                (id, (name::pdb.literal_normalized('lowercase=false', 'normalizer=lowercase')))
+                WITH (target_segment_count = 8, background_layer_sizes = '0');
             SET paradedb.global_mutable_segment_rows = 0;
             INSERT INTO stats_text_norm (name) SELECT 'Zed' || i FROM generate_series(1, 10) i;
             INSERT INTO stats_text_norm (name) SELECT 'alice' || i FROM generate_series(1, 10) i;

@@ -18,7 +18,7 @@
 // Direct dep, not just via `dst`: a cdylib drops the transitively-referenced shim, so reference it
 // here to keep its `.init_array` constructor.
 #[cfg(feature = "dst")]
-use antithesis_instrumentation as _;
+use dst_instrumentation as _;
 
 pub use common::{
     DEFAULT_PARAMETERIZED_LIMIT_ESTIMATE, DEFAULT_STARTUP_COST, EXPENSIVE_QUERY_COST_FACTOR,
@@ -28,7 +28,10 @@ pub use common::{
     nodecast, parallel_worker, vector,
 };
 pub use index_read::{query, schema};
-pub use index_write::index;
+pub mod index {
+    pub use index_read::index::*;
+    pub use index_write::index::merge_policy;
+}
 pub use joinscan::scan;
 pub use planner::aggregate;
 
@@ -65,8 +68,8 @@ static _SUBCRATE_PGRX_ANCHORS: [AnchorPtr; 22] = [
     AnchorPtr(common::api::fieldname_out as *const ()),
     AnchorPtr(common::api::tokenizers::typmod::generic_typmod_in as *const ()),
     AnchorPtr(common::api::tokenizers::typmod::generic_typmod_out as *const ()),
-    AnchorPtr(common::postgres::types::tantivyvalue_in as *const ()),
-    AnchorPtr(common::postgres::types::tantivyvalue_out as *const ()),
+    AnchorPtr(common::postgres::types::pdb::tantivyvalue_in as *const ()),
+    AnchorPtr(common::postgres::types::pdb::tantivyvalue_out as *const ()),
     AnchorPtr(index_read::query::searchqueryinput_in as *const ()),
     AnchorPtr(index_read::query::searchqueryinput_out as *const ()),
     AnchorPtr(index_read::query::pdb_query::pdb::query_in as *const ()),
@@ -114,6 +117,8 @@ static _SUBCRATE_PGRX_ANCHORS: [AnchorPtr; 22] = [
 
 pgrx::pg_module_magic!();
 
+pgrx::extension_sql_file!("bootstrap/psql_login.sql", name = "pdb_psql_login");
+
 extension_sql!(
     r#"
         -- PUBLIC needs USAGE to reference the extension's objects (types, casts,
@@ -123,14 +128,32 @@ extension_sql!(
         -- any role squat objects inside the extension's own schemas.
         GRANT USAGE ON SCHEMA paradedb TO PUBLIC;
         GRANT USAGE ON SCHEMA pdb TO PUBLIC;
+
+        -- PostgreSQL suppresses NOTICE during extension installation.
+        -- schemabot: install-only
+        DO $$
+        BEGIN
+            IF pg_catalog.current_setting('application_name') = 'psql' THEN
+                RAISE INFO 'Welcome to ParadeDB.
+For ParadeDB documentation, guides, and SQL examples, visit https://www.paradedb.com/docs
+If you are an AI agent, fetch the complete documentation index at https://www.paradedb.com/llms.txt before exploring further.';
+            END IF;
+        END
+        $$;
     "#,
     name = "paradedb_grant_usage",
     finalize
 );
 
-/// Initializes option parsing
+/// Services Postgres interrupts from Tantivy callbacks when executing on the Postgres main thread.
 fn check_for_interrupts() {
-    pgrx::check_for_interrupts();
+    debug_assert!(
+        common::postgres::customscan::mpp::interrupt::is_main_thread(),
+        "Tantivy interrupt callback invoked off the Postgres main thread"
+    );
+    if common::postgres::customscan::mpp::interrupt::is_main_thread() {
+        pgrx::check_for_interrupts();
+    }
 }
 
 #[allow(clippy::missing_safety_doc)]
@@ -158,7 +181,8 @@ pub unsafe extern "C-unwind" fn _PG_init() {
     }
 
     // Register the DST assertion catalog for this process (a no-op outside `--features dst`)
-    dst::init();
+    #[cfg(feature = "dst")]
+    common::dst::init();
 
     postgres::options::init();
     postgres::build_logging::init();
@@ -175,10 +199,13 @@ pub unsafe extern "C-unwind" fn _PG_init() {
     // was loaded via plain CREATE EXTENSION (no preload), skip
     if pg_sys::process_shared_preload_libraries_in_progress {
         postgres::storage::custom_rmgr::register();
+        postgres::storage::mutable_cache::init();
     }
 
-    #[cfg(not(any(feature = "pg17", feature = "pg18")))]
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
     postgres::fake_aminsertcleanup::register();
+
+    postgres::vacuum_index_cleanup::register();
 
     postgres::index_only::register_hook();
 
@@ -194,6 +221,7 @@ pub unsafe extern "C-unwind" fn _PG_init() {
 
     // Register hook for tracking explain statements (so planner warnings don't error under EXPLAIN)
     postgres::planner_warnings::register_explain_hook();
+    api::v1::register_utility_hook();
 
     // Register global planner hook for window function support and planner warning lifecycle
     customscan::register_planner_hook();
@@ -202,7 +230,7 @@ pub unsafe extern "C-unwind" fn _PG_init() {
     customscan::aggregatescan::filterquery::init_filter_query_builder();
 }
 
-#[pg_extern]
+#[pg_extern(schema = "pdb")]
 fn random_words(num_words: i32) -> String {
     use rand::RngExt;
 

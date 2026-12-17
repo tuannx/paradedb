@@ -21,20 +21,22 @@ mod cost;
 pub mod exec_methods;
 pub mod parallel;
 pub mod privdat;
-mod vector_cost;
 pub use planner::postgres::customscan::basescan::{missing_scan_error, projections};
 mod scan_state;
 pub mod telemetry;
+#[cfg(any(test, feature = "pg_test"))]
+mod vector_explain_tests;
 
 use crate::postgres::customscan::node::CustomScanNodeExt;
 use crate::postgres::deparse::node_to_string_owned;
-use crate::postgres::node::NodeExt;
+use crate::postgres::node::{MutateControl, NodeExt};
 use cost::{
     CostMemo, DriveCost, EstimationQuery, ScanParallelismInputs, WorkerDecisionReason,
     WorkerPathPolicy, costable_drive_cost, decide_scan_parallelism, estimate_path_cost,
     parallel_divisor, topk_can_prune_for_method,
 };
 
+use planner::postgres::customscan::vector_cost::{VectorParallelInputs, VectorWork};
 use std::ffi::CStr;
 use std::num::NonZeroUsize;
 use std::ptr::addr_of_mut;
@@ -44,7 +46,7 @@ use crate::api::operator::{
     estimate_query_cost, estimate_selectivity_and_cost, expr_contains_search_predicate,
 };
 use crate::api::window_aggregate::window_agg_oid;
-use crate::api::{HashMap, HashSet, OrderByFeature, OrderByInfo, Varno};
+use crate::api::{HashMap, HashSet, OrderByFeature, OrderByInfo, QueryVector, Varno};
 use crate::gucs;
 use crate::index::fast_fields_helper::{FFHelper, WhichFastField};
 use crate::index::mvcc::MvccSatisfies;
@@ -53,6 +55,7 @@ use crate::postgres::customscan::basescan::exec_methods::{
     ExecState, fast_fields, normal::NormalScanExecState,
 };
 use crate::postgres::customscan::basescan::privdat::{PrivateData, VectorFilterPlan};
+use crate::postgres::customscan::expr_eval::PreparedPgExpr;
 
 use crate::postgres::customscan::basescan::projections::snippet::{
     SnippetType, snippet_funcoids, snippet_positions_funcoids, snippets_funcoids, uses_snippets,
@@ -84,7 +87,8 @@ use crate::postgres::customscan::projections::{
 };
 use crate::postgres::customscan::qual_inspect::{
     PlannerContext, Qual, QualExtractState, SecurityPushdown, classify_security_pushdown,
-    extract_join_predicates, extract_quals, is_subplan, optimize_quals_with_heap_expr,
+    extract_join_predicates, extract_quals, is_subplan, is_vector_not_null,
+    optimize_quals_with_heap_expr,
 };
 use crate::postgres::customscan::solve_expr::SolvePostgresExpressions;
 use crate::postgres::customscan::{
@@ -94,7 +98,7 @@ use crate::postgres::customscan::{explain_score_funcoid, score_funcoids};
 use crate::postgres::heap::{HeapFetchState, VisibilityChecker};
 use crate::postgres::pgstat::{count_heap_fetch, count_index_scan, count_index_tuples};
 use crate::postgres::rel::PgSearchRelation;
-use crate::postgres::rel_get_bm25_index;
+use crate::postgres::rel_get_paradedb_index;
 use crate::postgres::search_operator_relations;
 use crate::postgres::serializable::predicate_lock_read;
 use crate::postgres::storage::metadata::MetaPage;
@@ -111,7 +115,6 @@ use crate::index::reader::vector::SharedVectorRouting;
 use crate::postgres::customscan::limit_offset::LimitOffset;
 use pgrx::{FromDatum, IntoDatum, PgList, PgMemoryContexts, pg_sys};
 use tantivy::snippet::SnippetGenerator;
-use tantivy::vector::{PostFilterStage, VectorFilterStrategy};
 
 use super::pullup::SourceContext;
 
@@ -314,14 +317,20 @@ impl BaseScan {
         builder: &mut CustomPathBuilder<BaseScan>,
         root: *mut pg_sys::PlannerInfo,
         rti: pg_sys::Index,
-        restrict_info: PgList<pg_sys::RestrictInfo>,
+        restrict_info: &PgList<pg_sys::RestrictInfo>,
         ri_type: RestrictInfoType,
         indexrel: &PgSearchRelation,
         uses_score_or_snippet: bool,
+        has_vector_orderby: bool,
         attempt_pushdown: bool,
+        ann_null_tests: &[*mut pg_sys::Node],
         deferred_plan_quals: &mut Vec<String>,
     ) -> Option<Qual> {
-        let mut state = QualExtractState::default();
+        let mut state = QualExtractState {
+            uses_our_operator: has_vector_orderby,
+            ann_null_tests,
+            ..Default::default()
+        };
         let context = PlannerContext::from_planner(root);
 
         let mut quals = extract_quals(
@@ -334,6 +343,9 @@ impl BaseScan {
             &mut state,
             attempt_pushdown,
         );
+        if has_vector_orderby && restrict_info.is_empty() {
+            quals = Some(Qual::All);
+        }
 
         // If full extraction failed (e.g., baserestrictinfo contains SubPlan from
         // RLS policies alongside our @@@ operator), try partial extraction: extract
@@ -346,7 +358,11 @@ impl BaseScan {
         // is unification possible?
         if quals.is_none() {
             let mut partial_quals = Vec::new();
-            let mut partial_state = QualExtractState::default();
+            let mut partial_state = QualExtractState {
+                uses_our_operator: has_vector_orderby,
+                ann_null_tests,
+                ..Default::default()
+            };
             let mut all_skipped_are_subplans = true;
             for ri in restrict_info.iter_ptr() {
                 if let Some(qual) = extract_quals(
@@ -434,17 +450,11 @@ impl BaseScan {
                     qual
                 });
             }
-            let mut quals = match join_quals.len() {
+            let quals = match join_quals.len() {
                 0 => None,
                 1 => join_quals.pop(),
                 _ => Some(Qual::And(join_quals)),
             };
-
-            let quals = Self::handle_heap_expr_optimization(
-                &join_qual_state,
-                &mut quals,
-                allow_without_operator,
-            );
 
             // If we have found something to push down in the join, then we can use the join quals
             // Note: these Join quals won't help in filtering down the data (as they contain
@@ -480,11 +490,9 @@ impl BaseScan {
             return quals;
         }
 
-        let quals = Self::handle_heap_expr_optimization(&state, &mut quals, allow_without_operator);
-
         // Finally, decide whether we can actually use the extracted quals.
         // We allow custom scan if:
-        // 1. The query uses one of our operators -- i.e. `@@@`. Plain PostgreSQL
+        // 1. The query uses a search operator or indexed vector ordering. Plain PostgreSQL
         //    operators we can lower into a Tantivy predicate (such as
         //    `path <@ 'Top.Science'::ltree`) do NOT count here: they get pushed
         //    down once the scan is chosen, but they don't justify the scan on
@@ -496,23 +504,6 @@ impl BaseScan {
         } else {
             None
         }
-    }
-
-    unsafe fn handle_heap_expr_optimization(
-        state: &QualExtractState,
-        quals: &mut Option<Qual>,
-        allow_without_operator: bool,
-    ) -> Option<Qual> {
-        if state.uses_heap_expr && !state.uses_our_operator && !allow_without_operator {
-            return None;
-        }
-
-        // Apply HeapExpr optimization to the base relation quals
-        if let Some(q) = quals {
-            optimize_quals_with_heap_expr(q);
-        }
-
-        quals.clone()
     }
 }
 
@@ -932,39 +923,54 @@ impl CustomScan for BaseScan {
                     builder.args().rti,
                 );
 
+            let rti = builder.args().rti;
+            // A plain table or materialized view, as for Join Scan and Aggregate Scan. This
+            // declines an inheritance parent: its index holds only its own rows, and Postgres
+            // scans each table of the inheritance tree on its own instead.
+            let relid = range_table::get_plain_relation_relid(builder.args().rte)?;
+
+            // The relation must also have a `USING paradedb` index.
+            let (table, paradedb_index) = rel_get_paradedb_index(relid)?;
+
+            let root = builder.args().root;
+            let source_context = SourceContext::new(rti, table, Some(paradedb_index), None);
+            let paradedb_index = source_context.indexrel().unwrap();
+            let topk_pathkey_info = pullup_topk_pathkeys(&source_context, root);
+            let raw_limit_offset = LimitOffset::from_root(root);
+            let ascending_vector_field = topk_pathkey_info
+                .pathkeys()
+                .and_then(|orders| orders.first())
+                .and_then(|order| match order {
+                    OrderByStyle::VectorDistance { name, .. } if order.direction().is_asc() => {
+                        Some(name)
+                    }
+                    _ => None,
+                });
+            let has_vector_orderby = raw_limit_offset.is_some() && ascending_vector_field.is_some();
+
             if matches!(ri_type, RestrictInfoType::None)
                 && !has_window_aggs
                 && !whole_where_folded_away
+                && !has_vector_orderby
             {
-                // this relation has no restrictions (WHERE clause predicates) and no window aggregates,
-                // so there's no need for us to do anything
+                if let (
+                    Some(limit_offset),
+                    PathKeyInfo::Unusable(UnusableReason::VectorMetricMismatch {
+                        field_metric,
+                        op_metric,
+                    }),
+                ) = (&raw_limit_offset, &topk_pathkey_info)
+                {
+                    warn_vector_metric_mismatch(
+                        limit_offset,
+                        *field_metric,
+                        *op_metric,
+                        "PostgreSQL",
+                        source_context.heaprel.name(),
+                    );
+                }
                 return None;
             }
-
-            let rti = builder.args().rti;
-            let (table, bm25_index) = {
-                let rte = builder.args().rte();
-
-                // we only support plain relation and join rte's
-                if rte.rtekind != pg_sys::RTEKind::RTE_RELATION
-                    && rte.rtekind != pg_sys::RTEKind::RTE_JOIN
-                {
-                    return None;
-                }
-
-                // and we only work on plain relations
-                let relkind = pg_sys::get_rel_relkind(rte.relid) as u8;
-                if relkind != pg_sys::RELKIND_RELATION && relkind != pg_sys::RELKIND_MATVIEW {
-                    return None;
-                }
-
-                // and that relation must have a `USING paradedb` index
-                let (table, bm25_index) = rel_get_bm25_index(rte.relid)?;
-
-                (table, bm25_index)
-            };
-
-            let root = builder.args().root;
 
             // quick look at the target list to see if we might need to do our const projections
             let target_list = (*(*builder.args().root).parse).targetList;
@@ -983,30 +989,54 @@ impl CustomScan for BaseScan {
             // Predicates implied by the partial index predicate are never evaluated, so they
             // can't leak.
             let filtered_restrict_info =
-                filter_implied_predicates(bm25_index.rd_indpred, &restrict_info);
+                filter_implied_predicates(paradedb_index.rd_indpred, &restrict_info);
 
             // SECURITY: keep leaky clauses out of the scan; they run in `plan.qual` instead.
             let (pushable_restrict_info, mut deferred_plan_quals) = split_leaky_quals(
                 root,
                 rel,
                 rti,
-                &bm25_index,
+                paradedb_index,
                 ri_type,
                 &filtered_restrict_info,
                 is_select,
             )?;
 
-            let quals = Self::extract_all_possible_quals(
-                &mut builder,
-                root,
-                rti,
-                pushable_restrict_info,
-                ri_type,
-                &bm25_index,
-                maybe_needs_const_projections,
-                is_select,
-                &mut deferred_plan_quals,
-            );
+            let ann_null_tests: Vec<_> = if has_vector_orderby
+                && is_select
+                && !has_window_aggs
+                && matches!(ri_type, RestrictInfoType::BaseRelation)
+                && deferred_plan_quals.is_empty()
+                && let Some(attno) = ascending_vector_field
+                    .and_then(|field| source_context.get_attno_by_name(field.as_ref()))
+            {
+                pushable_restrict_info
+                    .iter_ptr()
+                    .filter(|&ri| is_vector_not_null(ri, root, rti, attno))
+                    .map(|ri| (*ri).clause.cast())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let extract_scan_quals =
+                |builder: &mut CustomPathBuilder<BaseScan>,
+                 provisional_null_tests: &[*mut pg_sys::Node],
+                 deferred_plan_quals: &mut Vec<String>| {
+                    Self::extract_all_possible_quals(
+                        builder,
+                        root,
+                        rti,
+                        &pushable_restrict_info,
+                        ri_type,
+                        paradedb_index,
+                        maybe_needs_const_projections,
+                        has_vector_orderby,
+                        is_select,
+                        provisional_null_tests,
+                        deferred_plan_quals,
+                    )
+                };
+            let quals = extract_scan_quals(&mut builder, &ann_null_tests, &mut deferred_plan_quals);
             // Computed after extraction, which may defer clauses of its own.
             let has_deferred_quals = !deferred_plan_quals.is_empty();
 
@@ -1024,7 +1054,7 @@ impl CustomScan for BaseScan {
             // - `None` with `has_window_aggs`: No quals were extracted (e.g., no WHERE clause),
             //   but pdb.agg() window functions require ParadeDB custom scan execution, so default to Qual::All.
             // - `None` without `has_window_aggs`: Neither quals nor window aggs exist; decline custom path.
-            let quals = match quals {
+            let mut quals = match quals {
                 Some(q) => q,
                 None if has_window_aggs => Qual::All,
                 None if whole_where_folded_away => {
@@ -1034,7 +1064,7 @@ impl CustomScan for BaseScan {
                 None => return None,
             };
 
-            if missing_partial_index_predicate(bm25_index.rd_indpred, &restrict_info) {
+            if missing_partial_index_predicate(paradedb_index.rd_indpred, &restrict_info) {
                 return None;
             }
 
@@ -1048,12 +1078,9 @@ impl CustomScan for BaseScan {
             // states. Should consider having a separate builder for PrivateData.
             let mut custom_private = PrivateData::default();
 
-            let source_context = SourceContext::new(rti, table, Some(bm25_index), None);
-            let topk_pathkey_info = pullup_topk_pathkeys(&source_context, root);
-
             #[cfg(feature = "pg15")]
             let baserels = (*builder.args().root).all_baserels;
-            #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+            #[cfg(not(feature = "pg15"))]
             let baserels = (*builder.args().root).all_query_rels;
 
             // Detect if we are in a join context (more than 1 base relation in the query)
@@ -1078,7 +1105,6 @@ impl CustomScan for BaseScan {
             //     expression is NOT covered by this override — see #5573.
             // `is_limit_pushdown_safe` then gates on topology + predicates +
             // unsafe SRFs.
-            let raw_limit_offset = LimitOffset::from_root(builder.args().root);
             let limit_offset = raw_limit_offset.filter(|lo| {
                 let pg_says_pushable = (*builder.args().root).limit_tuples > -1.0;
                 let unnest_override = classify_target_list_srf(builder.args().root).is_safe();
@@ -1101,6 +1127,15 @@ impl CustomScan for BaseScan {
                         has_deferred_quals,
                     )
             });
+
+            if !ann_null_tests.is_empty() {
+                if limit_offset.is_some() {
+                    quals.elide_ann_null_tests(&ann_null_tests);
+                } else if !has_deferred_quals {
+                    quals = extract_scan_quals(&mut builder, &[], &mut deferred_plan_quals)?;
+                }
+            }
+            optimize_quals_with_heap_expr(&mut quals);
 
             // Get all columns referenced by this RTE throughout the entire query
             let referenced_columns = collect_maybe_fast_field_referenced_columns(rti, rel);
@@ -1171,12 +1206,11 @@ impl CustomScan for BaseScan {
                         );
                         precomputed_query_cost = estimated.query_cost;
                         precomputed_segment_count = estimated.segment_count;
-                        vector_filter_plan =
-                            vector_field.as_ref().map(|_| {
-                                VectorFilterPlan::Planned(estimated.vector_filter_strategy.expect(
-                                    "vector filter strategy must be selected during planning",
-                                ))
-                            });
+                        vector_filter_plan = vector_field.as_ref().map(|_| {
+                            estimated
+                                .vector_filter_strategy
+                                .map_or(VectorFilterPlan::Deferred, VectorFilterPlan::Planned)
+                        });
                         if norm_selec != UNASSIGNED_SELECTIVITY {
                             norm_selec
                         } else {
@@ -1315,29 +1349,31 @@ impl CustomScan for BaseScan {
                 };
 
                 // Decide the policy first: its reason gates the path cost below.
-                let policy = if let Some(VectorFilterPlan::Planned(strategy)) = vector_filter_plan {
-                    let work = vector_field.as_ref().and_then(|field| {
-                        vector_cost::VectorWork::for_query(
+                let policy = if let (Some(field), Some(filter_plan)) =
+                    (vector_field.as_ref(), vector_filter_plan)
+                {
+                    let match_all = estimation_query
+                        .resolve(query.clone())
+                        .unwrap_or_else(|_| query.clone())
+                        .is_match_all();
+                    let inputs = match filter_plan {
+                        VectorFilterPlan::Planned(strategy) => Some(VectorParallelInputs {
                             strategy,
-                            estimation_query
-                                .resolve(query.clone())
-                                .unwrap_or(query.clone()),
-                            (*rel).tuples.max(1.0),
-                            selectivity,
-                            field,
-                            source_context.indexrel().unwrap().options(),
-                        )
-                    });
+                            work: VectorWork::for_field(
+                                (*rel).tuples.max(1.0),
+                                selectivity,
+                                field,
+                                source_context.indexrel().unwrap().options(),
+                            ),
+                        }),
+                        VectorFilterPlan::Deferred => None,
+                    };
                     WorkerPathPolicy::for_vector_topk(
-                        strategy,
+                        match_all,
+                        inputs.as_ref(),
                         available_workers(),
-                        work,
                         parallel_leader_participates,
                     )
-                } else if matches!(vector_filter_plan, Some(VectorFilterPlan::Deferred)) {
-                    WorkerPathPolicy::SerialOnly {
-                        reason: WorkerDecisionReason::VectorWork,
-                    }
                 } else {
                     decide_scan_parallelism(ScanParallelismInputs {
                         prunability: topk_can_prune_for_method(&method, root, &quals),
@@ -1487,6 +1523,25 @@ impl CustomScan for BaseScan {
         paths.unwrap_or_default()
     }
 
+    fn visit_plan_queries(
+        private_data: &Self::PrivateData,
+        visit: &mut impl FnMut(pg_sys::Oid, &crate::query::SearchQueryInput),
+    ) {
+        let Some(heaprelid) = private_data.heaprelid() else {
+            return;
+        };
+        if let Some(query) = private_data.query() {
+            visit(heaprelid, query.as_ref());
+        }
+        for window_agg in private_data.window_aggregates() {
+            for agg in window_agg.targetlist.aggregates() {
+                if let Some(filter) = agg.filter_expr() {
+                    visit(heaprelid, filter.as_ref());
+                }
+            }
+        }
+    }
+
     fn plan_custom_path(mut builder: CustomScanBuilder<Self>) -> pg_sys::CustomScan {
         unsafe {
             bitmap_intersection::keep_bitmap_child_plan(&mut builder);
@@ -1510,7 +1565,7 @@ impl CustomScan for BaseScan {
                 // Note: root was not available in the planner hook, so we needed to delay this until now.
                 let private_data = builder.custom_private();
                 if let Some(heaprelid) = private_data.heaprelid()
-                    && let Some((_, bm25_index)) = rel_get_bm25_index(heaprelid)
+                    && let Some((_, paradedb_index)) = rel_get_paradedb_index(heaprelid)
                 {
                     let root = builder.args().root;
                     let rti = private_data
@@ -1519,14 +1574,14 @@ impl CustomScan for BaseScan {
 
                     resolve_window_aggregate_filters_at_plan_time(
                         &mut window_aggregates,
-                        &bm25_index,
+                        &paradedb_index,
                         root,
                         rti,
                     );
 
                     // Validate that all fields in window aggregates exist in the index schema
                     // and are supported for aggregate pushdown (not NUMERIC)
-                    if let Ok(schema) = crate::schema::SearchIndexSchema::open(&bm25_index) {
+                    if let Ok(schema) = crate::schema::SearchIndexSchema::open(&paradedb_index) {
                         for window_agg in &window_aggregates {
                             for agg_type in window_agg.targetlist.aggregates() {
                                 if let Err(e) = agg_type.validate_fields(&schema) {
@@ -1580,6 +1635,16 @@ impl CustomScan for BaseScan {
 
                     // track a triplet of (varno, varattno, attname) as 3 individual
                     // entries in the `attname_lookup` List
+                    attname_lookup.insert((rti as Varno, (*var).varattno), attname);
+                }
+            }
+
+            // The scan's own target list holds the calls that PostgreSQL places in this scan,
+            // such as the PlaceHolderVar of an inheritance parent, translated to this table.
+            for te in tlist.iter_ptr() {
+                for (_, var, attname) in
+                    pullout_funcexprs(te.cast(), &funcoids, rti, builder.args().root)
+                {
                     attname_lookup.insert((rti as Varno, (*var).varattno), attname);
                 }
             }
@@ -1663,16 +1728,30 @@ impl CustomScan for BaseScan {
                     .set_exec_method_type(ExecMethodType::Normal);
             }
 
-            // #5727: collect heap-filter and PostgresExpression nodes so we can
-            // hand them to `custom_exprs` below. `finalize_plan` walks that field
-            // for Param references; without it, `Gather.initParam` omits InitPlan
-            // outputs and parallel workers execute with empty param slots.
-            let expr_nodes = builder
+            // PostgreSQL walks custom_exprs for InitPlan dependencies and sends their
+            // values to parallel workers through Gather.initParam.
+            let mut expr_nodes = builder
                 .custom_private_mut()
                 .query_mut()
                 .as_mut()
                 .map(|q| q.collect_expression_nodes())
                 .unwrap_or_default();
+
+            if let ExecMethodType::TopK {
+                orderby_info: Some(orders),
+                ..
+            } = builder.custom_private().exec_method_type()
+            {
+                for order in orders {
+                    if let OrderByFeature::VectorDistance {
+                        query_vector: QueryVector::InitPlan(expr),
+                        ..
+                    } = &order.feature
+                    {
+                        expr_nodes.push(PreparedPgExpr::from_serialized(expr, &[]).as_ptr().cast());
+                    }
+                }
+            }
 
             // A Top K method carries the ORDER BY, query vector included, from here on.
             if matches!(
@@ -1832,7 +1911,7 @@ impl CustomScan for BaseScan {
         // (matching what begin_custom_scan will use via table_slot_callbacks).
         // This ensures ExecInitQual compiles plan.qual expressions for the
         // correct slot type, avoiding TTS_IS_VIRTUAL assertion failures.
-        #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+        #[cfg(not(feature = "pg15"))]
         unsafe {
             (*state).csstate.slotOps =
                 pg_sys::table_slot_callbacks((*state).custom_state().heaprel().as_ptr());
@@ -1873,36 +1952,8 @@ impl CustomScan for BaseScan {
             explainer.add_text("Worker Selection", reason.to_string());
         }
 
-        if explainer.is_verbose()
-            && let Some(plan) = state.custom_state().vector_filter_plan
-        {
-            explainer.add_text(
-                "Vector Filtering",
-                match state
-                    .custom_state()
-                    .search_reader
-                    .as_ref()
-                    .and_then(|reader| reader.vector_filter_strategy)
-                    .map(VectorFilterPlan::Planned)
-                    .unwrap_or(plan)
-                {
-                    VectorFilterPlan::Planned(VectorFilterStrategy::Pre {
-                        uses_fast_fields: false,
-                    }) => "Pre (postings)",
-                    VectorFilterPlan::Planned(VectorFilterStrategy::Pre {
-                        uses_fast_fields: true,
-                    }) => "Pre (fast fields)",
-                    VectorFilterPlan::Planned(VectorFilterStrategy::Post {
-                        stage: PostFilterStage::BeforeQuantizedScoring,
-                        ..
-                    }) => "Post (before quantized scoring)",
-                    VectorFilterPlan::Planned(VectorFilterStrategy::Post {
-                        stage: PostFilterStage::AfterQuantizedScoring,
-                        ..
-                    }) => "Post (after quantized scoring)",
-                    VectorFilterPlan::Deferred => "Deferred until execution",
-                },
-            );
+        if let Some(summary) = state.custom_state().vector_scan_summary() {
+            explainer.add_vector_search(None, &summary);
         }
 
         if explainer.is_analyze() {
@@ -2106,13 +2157,18 @@ impl CustomScan for BaseScan {
             }
 
             // setup the structures we need to do mvcc checking and heap fetching
-            state.custom_state_mut().visibility_checker =
-                Some(VisibilityChecker::with_rel_and_snap(
-                    state.custom_state().heaprel(),
-                    pg_sys::GetActiveSnapshot(),
-                ));
-            state.custom_state_mut().doc_from_heap_state =
-                Some(HeapFetchState::new(state.custom_state().heaprel()));
+            let rel_read_only =
+                crate::postgres::utils::scan_rel_is_read_only(&raw mut state.csstate.ss);
+            state.custom_state_mut().rel_read_only = rel_read_only;
+            state.custom_state_mut().visibility_checker = Some(VisibilityChecker::for_scan(
+                state.custom_state().heaprel(),
+                pg_sys::GetActiveSnapshot(),
+                rel_read_only,
+            ));
+            state.custom_state_mut().doc_from_heap_state = Some(HeapFetchState::for_scan(
+                state.custom_state().heaprel(),
+                rel_read_only,
+            ));
 
             // and finally, get the custom scan itself properly initialized
             let tupdesc = state.custom_state().heaptupdesc();
@@ -2122,6 +2178,16 @@ impl CustomScan for BaseScan {
                 addr_of_mut!(state.csstate.ss),
                 tupdesc,
                 pg_sys::table_slot_callbacks(state.custom_state().heaprel().as_ptr()),
+                // No `TTS_FLAG_OBEYS_NOT_NULL_CONSTRAINTS`: a snapshot older than a `SET NOT NULL`
+                // can still see deleted rows with a NULL in that column, and the flag would
+                // deform them at the wrong offsets.
+                #[cfg(not(any(
+                    feature = "pg15",
+                    feature = "pg16",
+                    feature = "pg17",
+                    feature = "pg18"
+                )))]
+                0,
             );
 
             // On PG15, ExecInitCustomScan hardcodes &TTSOpsVirtual for the scan slot
@@ -2286,6 +2352,7 @@ impl CustomScan for BaseScan {
 
                             // the ctid is not visible
                             None => {
+                                exec_method.record_invisible(doc_address);
                                 continue;
                             }
                         };
@@ -2549,6 +2616,39 @@ unsafe fn window_funcs_are_position_only(parse: *mut pg_sys::Query) -> bool {
     })
 }
 
+fn warn_vector_metric_mismatch(
+    limit_offset: &LimitOffset,
+    field_metric: VectorMetric,
+    op_metric: VectorMetric,
+    method_name: &str,
+    table_name: &str,
+) {
+    if gucs::planner_warnings() == gucs::PlannerWarnings::Off {
+        return;
+    }
+
+    BaseScan::add_planner_warning(
+        format!(
+            "Query has LIMIT {} but is not using Top K scan (using {} instead). \
+             Reason: ORDER BY uses the {} ({:?}) operator but the index attribute was built with \
+             the {} opclass ({:?}). \
+             This may cause poor performance on large datasets. \
+             Remedies: Either change the ORDER BY operator to {} (matching the index opclass), \
+             or rebuild the index with the {} opclass on the vector column.. \
+             To disable this warning: SET paradedb.planner_warnings = 'off'",
+            limit_offset.limit,
+            method_name,
+            op_metric.operator(),
+            op_metric,
+            field_metric.opclass_name(),
+            field_metric,
+            field_metric.operator(),
+            op_metric.opclass_name(),
+        ),
+        table_name,
+    );
+}
+
 ///
 /// Validates whether a query that should use Top K scan is actually using it.
 ///
@@ -2621,22 +2721,16 @@ fn validate_topk_expectation(
         PathKeyInfo::Unusable(UnusableReason::VectorMetricMismatch {
             field_metric,
             op_metric,
-        }) => (
-            format!(
-                "ORDER BY uses the {} ({:?}) operator but the index attribute was built with \
-                 the {} opclass ({:?})",
-                op_metric.operator(),
-                op_metric,
-                field_metric.opclass_name(),
-                field_metric,
-            ),
-            format!(
-                "Either change the ORDER BY operator to {} (matching the index opclass), \
-                 or rebuild the index with the {} opclass on the vector column.",
-                field_metric.operator(),
-                op_metric.opclass_name(),
-            ),
-        ),
+        }) => {
+            warn_vector_metric_mismatch(
+                privdata.limit_offset().as_ref().unwrap(),
+                *field_metric,
+                *op_metric,
+                method_name,
+                table_name,
+            );
+            return;
+        }
         PathKeyInfo::Unusable(UnusableReason::UnsafeCollation) => (
             "ORDER BY columns whose collation is not byte-ordered (C-like) cannot be pushed down to the index"
                 .to_string(),
@@ -2794,10 +2888,9 @@ fn assign_exec_method(builder: &mut CustomScanStateBuilder<BaseScan, PrivateData
         ExecMethodType::TopK {
             heaprelid,
             limit_offset,
-            orderby_info,
-            window_aggregates: _,
+            ..
         } => builder.custom_state().assign_exec_method(
-            exec_methods::top_k::TopKScanExecState::new(heaprelid, &limit_offset, orderby_info),
+            exec_methods::top_k::TopKScanExecState::new(heaprelid, &limit_offset),
             None,
         ),
 
@@ -3110,76 +3203,30 @@ unsafe fn inject_window_aggregate_placeholders(
     (new_tlist.into_pg(), placeholders)
 }
 
-// Helper function to recursively search and replace window_agg calls
-//
-// Note: This follows a similar recursive pattern to replace_in_node() in hook.rs,
-// but operates at a different stage:
-// - That function: Planning stage - replaces WindowFunc → window_agg() placeholder
-// - This function: Execution stage - replaces window_agg() → Var placeholder for value injection
-//
-// TODO: This duplication could potentially be eliminated by moving to UPPERREL_WINDOW handling.
-// See https://github.com/paradedb/paradedb/issues/3455
 fn replace_window_agg_with_placeholder(
     node: *mut pg_sys::Node,
     window_agg_procid: pg_sys::Oid,
     result_type_oid: pg_sys::Oid,
     columns: &mut PlaceholderColumns,
 ) -> (*mut pg_sys::Node, Option<PlaceholderColumn>) {
-    if node.is_null() {
-        return (node, None);
-    }
-
-    // Check if this is the window_agg FuncExpr
-    if let Some(funcexpr) = unsafe { nodecast!(FuncExpr, node) } {
-        let funcexpr = unsafe { &*funcexpr };
-        if funcexpr.funcid == window_agg_procid {
-            // Found it! Replace with a placeholder Var node
-            let (column, var) =
-                unsafe { columns.add(result_type_oid, pg_sys::DEFAULT_COLLATION_OID) };
-
-            return (var.cast(), Some(column));
-        }
-
-        // Not window_agg, but might have window_agg as an argument
-        let args = unsafe { PgList::<pg_sys::Node>::from_pg(funcexpr.args) };
-        let mut new_args = PgList::<pg_sys::Node>::new();
-        let mut found_placeholder = None;
-        let mut modified = false;
-
-        for arg in args.iter_ptr() {
-            let (new_arg, placeholder_opt) = replace_window_agg_with_placeholder(
-                arg,
-                window_agg_procid,
-                result_type_oid,
-                columns,
-            );
-            if placeholder_opt.is_some() {
-                found_placeholder = placeholder_opt;
-                modified = true;
+    let mut placeholder = None;
+    let expr = unsafe {
+        node.mutate(|node| match (*node).type_ {
+            pg_sys::NodeTag::T_FuncExpr
+                if (*node.cast::<pg_sys::FuncExpr>()).funcid == window_agg_procid =>
+            {
+                let (column, var) = columns.add(result_type_oid, pg_sys::DEFAULT_COLLATION_OID);
+                placeholder = Some(column);
+                MutateControl::Replace(var.cast())
             }
-            if new_arg != arg {
-                modified = true;
-            }
-            new_args.push(new_arg);
-        }
-
-        if modified {
-            // Create a new FuncExpr with modified arguments
-            let new_funcexpr = unsafe {
-                pg_sys::makeFuncExpr(
-                    funcexpr.funcid,
-                    funcexpr.funcresulttype,
-                    new_args.into_pg(),
-                    funcexpr.funccollid,
-                    funcexpr.inputcollid,
-                    funcexpr.funcformat,
-                )
-            };
-            return (new_funcexpr.cast(), found_placeholder);
-        }
+            pg_sys::NodeTag::T_FuncExpr | pg_sys::NodeTag::T_List => MutateControl::Continue,
+            _ => MutateControl::Replace(node),
+        })
+    };
+    match placeholder {
+        Some(column) => (expr, Some(column)),
+        None => (node, None),
     }
-
-    (node, None)
 }
 
 /// Determine whether there are any pathkeys at all, and whether we might be able to push down
@@ -3322,6 +3369,7 @@ fn base_query_has_search_predicates(
         | SearchQueryInput::FieldedQuery { query: pdb::Query::Exists, .. }
         | SearchQueryInput::FieldedQuery { query: pdb::Query::FastFieldRangeWeight { .. }, .. }
         | SearchQueryInput::FieldedQuery { query: pdb::Query::MoreLikeThis { .. }, .. }
+        | SearchQueryInput::FieldedQuery { query: pdb::Query::MoreLikeThisDocument { .. }, .. }
         | SearchQueryInput::MoreLikeThis { .. } => false,
 
         // These are search predicates that use the @@@ operator

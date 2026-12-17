@@ -64,7 +64,7 @@ postgresql_conf = "Subscriber"
 sql = """
 DROP TABLE IF EXISTS test CASCADE;
 DROP TABLE IF EXISTS categories CASCADE;
-CREATE EXTENSION IF NOT EXISTS pg_search CASCADE;
+CREATE EXTENSION IF NOT EXISTS pg_search;
 
 CREATE TABLE categories (
     id INTEGER PRIMARY KEY,
@@ -89,12 +89,9 @@ CREATE SUBSCRIPTION stressgres_sub CONNECTION '@Publisher_CONNSTR@' PUBLICATION 
 SELECT pg_sleep(5);
 
 CREATE INDEX idxtest ON test USING paradedb (id, message, category_id) WITH (
-    layer_sizes = '10kb, 100kb, 1mb, 100mb',
-    numeric_fields = '{"category_id": {"fast": true}}'
+    layer_sizes = '10kb, 100kb, 1mb, 100mb'
 );
-CREATE INDEX idxcategories ON categories USING paradedb (id, name) WITH (
-    text_fields = '{"name": {"fast": true, "tokenizer": {"type": "raw"}}}'
-);
+CREATE INDEX idxcategories ON categories USING paradedb (id, (name::pdb.literal_normalized('columnar=true')));
 
 -- Initialize the subscriber's visibility and statistics before the workload starts.
 VACUUM (ANALYZE) test;
@@ -124,7 +121,7 @@ title = "Index Info Monitor"
 destination = "Subscriber"
 sql = """
 SELECT segno, visible, recyclable, xmax, num_docs, num_deleted, byte_size
-FROM paradedb.index_info('idxtest', true)
+FROM pdb.index_info('idxtest', true)
 ORDER BY byte_size DESC;
 """
 
@@ -141,7 +138,7 @@ SELECT count(*) FILTER (WHERE visible) AS visible,
        pg_relation_size('idxtest') / 8192 AS pages,
        pg_relation_size('idxtest') AS relation_size,
        pg_size_pretty(pg_relation_size('idxtest'))
-FROM paradedb.index_info('idxtest', true);
+FROM pdb.index_info('idxtest', true);
 """
 destinations = ["Subscriber"]
 
@@ -281,7 +278,7 @@ window_height = 10
 log_tps = false
 title = "Find by ctid"
 sql = """
-select ctid::text, id, message, old_message, paradedb.find_ctid('idxtest', ctid) as segment_ids, now()::text, txid_current()::numeric from test where message ilike '%beer%' order by id limit 100;
+select ctid::text, id, message, old_message, pdb.find_ctid('idxtest', ctid) as segment_ids, now()::text, txid_current()::numeric from test where message ilike '%beer%' order by id limit 100;
 """
 destinations = ["Subscriber"]
 

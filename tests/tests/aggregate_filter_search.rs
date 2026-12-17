@@ -95,13 +95,13 @@ fn assert_pushdown_parity<T>(conn: &mut PgConnection, query: &str) -> Vec<T>
 where
     T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin + PartialEq + Debug,
 {
-    "SET paradedb.enable_aggregate_custom_scan TO on".execute(conn);
+    "SET paradedb.enable_aggregate_custom_scan TO on".execute_and_discard_plans(conn);
     assert_uses_datafusion_aggregate_scan(conn, query);
     let pushed_down = query.fetch::<T>(conn);
 
-    "SET paradedb.enable_aggregate_custom_scan TO off".execute(conn);
+    "SET paradedb.enable_aggregate_custom_scan TO off".execute_and_discard_plans(conn);
     let native = query.fetch::<T>(conn);
-    "SET paradedb.enable_aggregate_custom_scan TO on".execute(conn);
+    "SET paradedb.enable_aggregate_custom_scan TO on".execute_and_discard_plans(conn);
 
     assert_eq!(
         pushed_down, native,
@@ -231,7 +231,7 @@ fn filter_search_predicate_on_other_join_side(mut conn: PgConnection) {
 #[rstest]
 #[case::match_disjunction("a.body ||| 'database search'")]
 #[case::match_conjunction("a.body &&& 'database query'")]
-#[case::term_query("a.body @@@ pdb.term('database')")]
+#[case::term_query("a.body === 'database'")]
 #[case::parse_query("a.id @@@ pdb.parse('body:engine*')")]
 fn filter_search_operator_variants(#[case] predicate: &str, mut conn: PgConnection) {
     setup_articles(&mut conn);

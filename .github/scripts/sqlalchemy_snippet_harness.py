@@ -10,6 +10,7 @@ from typing import Any
 
 from paradedb.sqlalchemy.vector import Vector
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Date,
     DateTime,
@@ -30,7 +31,7 @@ def build_database_url() -> str:
     user = os.environ.get("PARADEDB_USER", getpass.getuser())
     password = os.environ.get("PARADEDB_PASSWORD", "")
     host = os.environ.get("PARADEDB_HOST", "localhost")
-    port = os.environ.get("PARADEDB_PORT", "28818")
+    port = os.environ.get("PARADEDB_PORT", "28819")
     database = os.environ.get("PARADEDB_DATABASE", "postgres")
 
     credentials = user
@@ -117,12 +118,23 @@ class MockItemPath(Base):
     description: Mapped[str] = mapped_column(Text)
 
 
+class DocumentChunk(Base):
+    """Model for the chunked search fixture."""
+
+    __tablename__ = "document_chunks"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    document_id: Mapped[int | None] = mapped_column(BigInteger)
+    embedding: Mapped[list[float]] = mapped_column(Vector(3))
+
+
 engine = create_engine(DATABASE_URL, future=True)
 
 __all__ = [
     "DATABASE_URL",
     "ArrayDemo",
     "Base",
+    "DocumentChunk",
     "MockItem",
     "MockItemGeo",
     "MockItemPath",

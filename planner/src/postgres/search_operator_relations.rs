@@ -33,6 +33,7 @@
 
 use std::cell::RefCell;
 use std::ffi::CStr;
+use std::rc::Rc;
 
 use pgrx::{PgList, pg_sys};
 
@@ -64,22 +65,16 @@ struct SearchedRelation {
 const MAX_QUERY_DEPTH: usize = 64;
 
 thread_local! {
-    /// One record per planner invocation in progress, innermost last. The planner re-enters
-    /// itself when it evaluates a SQL function while folding constants.
-    static RECORDS: RefCell<Vec<Vec<SearchedRelation>>> = const { RefCell::new(Vec::new()) };
+    static RECORD: RefCell<Option<Rc<[SearchedRelation]>>> = const { RefCell::new(None) };
 }
 
 /// Runs `plan` with the record for `parse` in place, for [`applies_to`] to consult.
 pub unsafe fn record_during<T>(parse: *mut pg_sys::Query, plan: impl FnOnce() -> T) -> T {
-    RECORDS.with(|records| records.borrow_mut().push(searched_relations_in(parse)));
-    // Pops the record once planning ends, by error too.
-    // NOTE: We intentionally do NOT use `impl_safe_drop!` here because the body only pops a thread
-    // local, and the record has to go when the planner raises too.
-    let _scope = std::mem::DropGuard::new((), |()| {
-        RECORDS.with(|records| {
-            records.borrow_mut().pop();
-        });
-    });
+    let relations = searched_relations_in(parse);
+    let record = (!relations.is_empty()).then(|| Rc::from(relations));
+    let previous = RECORD.replace(record);
+    // We do not use `impl_safe_drop!` because nested planning must restore the outer record on error.
+    let _scope = std::mem::DropGuard::new(previous, |previous| RECORD.set(previous));
     plan()
 }
 
@@ -103,51 +98,43 @@ unsafe fn applies_to_matching(
     rti: pg_sys::Index,
     matches_scope: impl Fn(&SearchedRelation) -> bool,
 ) -> bool {
-    RECORDS.with(|records| {
-        let records = records.borrow();
-        let Some(record) = records.last() else {
-            return false;
-        };
-        if record.is_empty() {
-            return false;
-        }
-        // Partitions and inheritance children scan under their own relid and alias, and the
-        // planner rebuilds their `Var`s without a location. The record names the parent, and
-        // the parent's own relation still carries the `Var`s as written.
-        let Some((rti, rte)) = top_parent(root, rti) else {
-            return false;
-        };
-        let rel = *(*root).simple_rel_array.add(rti as usize);
-        if rel.is_null() {
-            return false;
-        }
-        let alias = rte_alias_bytes(&*rte);
-        let candidates: Vec<&SearchedRelation> = record
-            .iter()
-            .filter(|searched| {
-                searched.relid == (*rte).relid && searched.alias == alias && matches_scope(searched)
+    let Some(record) = RECORD.with_borrow(Clone::clone) else {
+        return false;
+    };
+    // Postgres builds child `Var`s without parser locations. The parent has the original locations.
+    let Some((rti, rte)) = top_parent(root, rti) else {
+        return false;
+    };
+    let rel = *(*root).simple_rel_array.add(rti as usize);
+    if rel.is_null() {
+        return false;
+    }
+    let alias = rte_alias_bytes(&*rte);
+    let candidates: Vec<&SearchedRelation> = record
+        .iter()
+        .filter(|searched| {
+            searched.relid == (*rte).relid && searched.alias == alias && matches_scope(searched)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let references_entry = |node: *mut pg_sys::Node| {
+        node.any(|node| {
+            nodecast!(Var, node).is_some_and(|var| {
+                (*var).varno as pg_sys::Index == rti
+                    && (*var).location >= 0
+                    && candidates
+                        .iter()
+                        .any(|searched| searched.var_locations.contains(&(*var).location))
             })
-            .collect();
-        if candidates.is_empty() {
-            return false;
-        }
-        let references_entry = |node: *mut pg_sys::Node| {
-            node.any(|node| {
-                nodecast!(Var, node).is_some_and(|var| {
-                    (*var).varno as pg_sys::Index == rti
-                        && (*var).location >= 0
-                        && candidates
-                            .iter()
-                            .any(|searched| searched.var_locations.contains(&(*var).location))
-                })
-            })
-        };
-        (!(*rel).reltarget.is_null() && references_entry((*(*rel).reltarget).exprs.cast()))
-            || PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo)
-                .iter_ptr()
-                .chain(PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo).iter_ptr())
-                .any(|ri| references_entry((*ri).clause.cast()))
-    })
+        })
+    };
+    (!(*rel).reltarget.is_null() && references_entry((*(*rel).reltarget).exprs.cast()))
+        || PgList::<pg_sys::RestrictInfo>::from_pg((*rel).baserestrictinfo)
+            .iter_ptr()
+            .chain(PgList::<pg_sys::RestrictInfo>::from_pg((*rel).joininfo).iter_ptr())
+            .any(|ri| references_entry((*ri).clause.cast()))
 }
 
 /// True if `node` contains a search predicate. At plan time the operator may already be in its
@@ -173,8 +160,18 @@ fn rte_alias_bytes(rte: &pg_sys::RangeTblEntry) -> &[u8] {
 /// The entry `rti` scans, or the top parent it was expanded from, when that is a relation.
 pub(crate) unsafe fn top_parent(
     root: *mut pg_sys::PlannerInfo,
-    mut rti: pg_sys::Index,
+    rti: pg_sys::Index,
 ) -> Option<(pg_sys::Index, *mut pg_sys::RangeTblEntry)> {
+    let rti = ancestor_rti(root, rti, None)?;
+    let rte = *(*root).simple_rte_array.add(rti as usize);
+    (!rte.is_null() && (*rte).rtekind == pg_sys::RTEKind::RTE_RELATION).then_some((rti, rte))
+}
+
+unsafe fn ancestor_rti(
+    root: *mut pg_sys::PlannerInfo,
+    mut rti: pg_sys::Index,
+    ancestor: Option<pg_sys::Index>,
+) -> Option<pg_sys::Index> {
     loop {
         if rti == 0 || rti as i32 >= (*root).simple_rel_array_size {
             return None;
@@ -185,13 +182,38 @@ pub(crate) unsafe fn top_parent(
         } else {
             *appinfos.add(rti as usize)
         };
+        if ancestor == Some(rti) || (ancestor.is_none() && appinfo.is_null()) {
+            return Some(rti);
+        }
         if appinfo.is_null() {
-            let rte = *(*root).simple_rte_array.add(rti as usize);
-            return (!rte.is_null() && (*rte).rtekind == pg_sys::RTEKind::RTE_RELATION)
-                .then_some((rti, rte));
+            return None;
         }
         rti = (*appinfo).parent_relid;
     }
+}
+
+/// Translate an ancestor's expression into the child's heap attribute numbering.
+pub(crate) unsafe fn translate_ancestor_expression(
+    root: *mut pg_sys::PlannerInfo,
+    node: *mut pg_sys::Node,
+    parent_rti: pg_sys::Index,
+    child_rti: pg_sys::Index,
+) -> Option<*mut pg_sys::Node> {
+    ancestor_rti(root, child_rti, Some(parent_rti))?;
+    if parent_rti == child_rti {
+        return Some(node);
+    }
+    let child = *(*root).simple_rel_array.add(child_rti as usize);
+    let parent = *(*root).simple_rel_array.add(parent_rti as usize);
+    if child.is_null() || parent.is_null() {
+        return None;
+    }
+    #[cfg(feature = "pg15")]
+    let translated =
+        pg_sys::adjust_appendrel_attrs_multilevel(root, node, (*child).relids, (*parent).relids);
+    #[cfg(not(feature = "pg15"))]
+    let translated = pg_sys::adjust_appendrel_attrs_multilevel(root, node, child, parent);
+    Some(translated)
 }
 
 /// The left operand of `node` when `node` is a search predicate as a query writes it.
@@ -234,6 +256,7 @@ unsafe fn query_applies_search_operator(query: *mut pg_sys::Query, depth: usize)
     if query.is_null() || depth >= MAX_QUERY_DEPTH {
         return false;
     }
+    pg_sys::check_stack_depth();
     // A `SubLink` hands its `subselect`, a `Query`, to the walker. That is the only way a
     // `Query` shows up inside an expression.
     let predicates = |node: *mut pg_sys::Node| {
@@ -322,6 +345,7 @@ unsafe fn visit_expr(
     entries: &mut [Entry],
     found: &mut Vec<SearchedRelation>,
 ) {
+    pg_sys::check_stack_depth();
     node.walk(|node| {
         if let Some(subquery) = nodecast!(Query, node) {
             collect_searched_relations(subquery, depth + 1, found);
@@ -404,6 +428,7 @@ unsafe fn collect_searched_relations(
     if query.is_null() || depth >= MAX_QUERY_DEPTH {
         return;
     }
+    pg_sys::check_stack_depth();
     let rtable = PgList::<pg_sys::RangeTblEntry>::from_pg((*query).rtable);
     let mut entries: Vec<Entry> = (0..=rtable.len()).map(|_| Entry::default()).collect();
     let entry_count = entries.len();

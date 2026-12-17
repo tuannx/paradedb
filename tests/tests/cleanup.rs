@@ -23,7 +23,7 @@ use tests::fixtures::*;
 fn verify_index(mut conn: PgConnection) {
     SimpleProductsTable::setup().execute(&mut conn);
     let (count,) =
-        "SELECT count(*) FROM pdb.verify_index('paradedb.bm25_search_bm25_index') WHERE NOT passed"
+        "SELECT count(*) FROM pdb.verify_index('paradedb.bm25_search_paradedb_idx') WHERE NOT passed"
             .fetch_one::<(i64,)>(&mut conn);
     assert_eq!(count, 0);
 }
@@ -84,7 +84,7 @@ fn bulk_insert_segments_behavior(mut conn: PgConnection) {
         1
     )
     .execute(&mut conn);
-    let nsegments = "SELECT COUNT(*) FROM paradedb.index_info('idxtest_table');"
+    let nsegments = "SELECT COUNT(*) FROM pdb.index_info('idxtest_table');"
         .fetch_one::<(i64,)>(&mut conn)
         .0 as usize;
     assert_eq!(nsegments, 1);
@@ -96,7 +96,7 @@ fn bulk_insert_segments_behavior(mut conn: PgConnection) {
         4 * mutable_segment_rows
     )
     .execute(&mut conn);
-    let nsegments = "SELECT COUNT(*) FROM paradedb.index_info('idxtest_table');"
+    let nsegments = "SELECT COUNT(*) FROM pdb.index_info('idxtest_table');"
         .fetch_one::<(i64,)>(&mut conn)
         .0 as usize;
     assert_eq!(nsegments, 2);

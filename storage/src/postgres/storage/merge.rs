@@ -21,7 +21,7 @@ use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::block::{
     BM25PageSpecialData, LinkedList, MVCCEntry, PgItem, block_number_is_valid, bm25_max_free_space,
 };
-use crate::postgres::storage::buffer::{BufferManager, BufferMut, PinnedBuffer};
+use crate::postgres::storage::buffer::{BufferManager, BufferMut, Item, PinnedBuffer};
 use crate::postgres::storage::fsm::FreeSpaceManager;
 use crate::postgres::storage::{LinkedBytesList, LinkedItemList};
 use pgrx::{StringInfo, pg_sys};
@@ -260,7 +260,7 @@ impl From<MergeEntry> for PgItem {
         let mut buf = StringInfo::new();
         let len = bincode::serde::encode_into_std_write(value, &mut buf, bincode::config::legacy())
             .expect("expected to serialize valid MergeEntry");
-        PgItem(buf.into_char_ptr() as pg_sys::Item, len as pg_sys::Size)
+        PgItem(buf.into_char_ptr() as Item, len as pg_sys::Size)
     }
 }
 
@@ -437,7 +437,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             let reclaimed = Spi::get_one::<i64>(&format!(
-                "SELECT count(DISTINCT free_blockno) FROM paradedb.fsm_info('merge_list_reclaim_test_idx') WHERE free_blockno IN ({blocks})"
+                "SELECT count(DISTINCT free_blockno) FROM pdb.fsm_info('merge_list_reclaim_test_idx') WHERE free_blockno IN ({blocks})"
             ))?.unwrap();
             assert_eq!(reclaimed as usize, expected_blocks.len());
         }
@@ -478,7 +478,7 @@ mod tests {
         drop(indexrel);
 
         let reaped_pid = Spi::get_one::<i32>(
-            "SELECT paradedb.merge_lock_garbage_collect('merge_list_pid_test_idx'::regclass)",
+            "SELECT pdb.merge_lock_garbage_collect('merge_list_pid_test_idx'::regclass)",
         )?;
         assert_eq!(reaped_pid, Some(-1));
 

@@ -36,8 +36,8 @@ use crate::query::numeric::{
     string_to_json_numeric,
 };
 use crate::query::pdb_query::pdb::{FuzzyData, ScoreAdjustStyle, SlopData};
+use crate::query::proximity::ProximityClause;
 use crate::query::proximity::query::ProximityQuery;
-use crate::query::proximity::{ProximityClause, ProximityDistance};
 use crate::query::range::{Comparison, RangeField};
 use crate::query::{
     QueryError, SearchQueryInput, check_range_bounds, coerce_bound_to_field_type, value_to_term,
@@ -58,8 +58,8 @@ use std::ffi::CStr;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
     ExistsQuery, FastFieldRangeQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery,
-    Query as TantivyQuery, Query, QueryParser, RangeQuery, RegexPhraseQuery, RegexQuery,
-    SynonymQuery, TermQuery, TermSetQuery,
+    Query as TantivyQuery, Query, QueryParser, QueryParserError, RangeQuery, RegexPhraseQuery,
+    RegexQuery, SynonymQuery, TermQuery, TermSetQuery,
 };
 use tantivy::query_grammar::{self, UserInputAst, UserInputBound, UserInputLeaf, UserInputLiteral};
 use tantivy::schema::{Field, FieldType, Type};
@@ -94,6 +94,34 @@ pub mod pdb {
     use serde::{Deserialize, Serialize};
     use std::collections::Bound;
     use std::fmt::{Display, Formatter};
+
+    /// Reads a `Proximity` query, also in the `{left, distance, right}` form that releases before
+    /// `{clause}` stored.
+    fn deserialize_proximity<'de, D>(deserializer: D) -> Result<ProximityClause, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Shape {
+            clause: Option<ProximityClause>,
+            left: Option<ProximityClause>,
+            distance: Option<ProximityDistance>,
+            right: Option<ProximityClause>,
+        }
+
+        let shape = Shape::deserialize(deserializer)?;
+        match (shape.clause, shape.left, shape.distance, shape.right) {
+            (Some(clause), None, None, None) => Ok(clause),
+            (None, Some(left), Some(distance), Some(right)) => Ok(ProximityClause::Proximity {
+                left: Box::new(left),
+                distance,
+                right: Box::new(right),
+            }),
+            _ => Err(serde::de::Error::custom(
+                "a proximity query has either `clause`, or `left`, `distance` and `right`",
+            )),
+        }
+    }
 
     #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
     #[serde(rename_all = "snake_case")]
@@ -191,6 +219,11 @@ pub mod pdb {
         MoreLikeThis {
             key_value: PdbOwnedValue,
             fields: Option<Vec<String>>,
+            #[serde(flatten)]
+            options: MoreLikeThisOptions,
+        },
+        MoreLikeThisDocument {
+            document: Vec<(String, PdbOwnedValue)>,
             #[serde(flatten)]
             options: MoreLikeThisOptions,
         },
@@ -304,10 +337,9 @@ pub mod pdb {
             phrases: Vec<String>,
             max_expansions: Option<u32>,
         },
+        #[serde(deserialize_with = "deserialize_proximity")]
         Proximity {
-            left: ProximityClause,
-            distance: ProximityDistance,
-            right: ProximityClause,
+            clause: ProximityClause,
         },
         TokenizedPhrase {
             phrase: String,
@@ -405,6 +437,19 @@ impl pdb::Query {
             fuzzy_data: None,
             slop_data: None,
             synonyms: None,
+        }
+    }
+
+    /// The string of a query that [`Self::unclassified_string`] made, with nothing added since.
+    pub fn plain_string(&self) -> Option<&str> {
+        match self {
+            pdb::Query::UnclassifiedString {
+                string,
+                fuzzy_data: None,
+                slop_data: None,
+                synonyms: None,
+            } => Some(string),
+            _ => None,
         }
     }
 
@@ -551,6 +596,10 @@ impl pdb::Query {
                 Some(query) => Box::new(query),
                 None => Box::new(EmptyQuery),
             },
+            pdb::Query::MoreLikeThisDocument { document, options } => Box::new(
+                MoreLikeThisQueryBuilder::new(options, index_created_by_version)
+                    .with_named_document(document, schema)?,
+            ),
 
             pdb::Query::UnclassifiedString { .. } => {
                 // this would indicate a problem with the various operator SUPPORT functions failing
@@ -694,11 +743,7 @@ impl pdb::Query {
                 phrases,
                 max_expansions,
             )?,
-            pdb::Query::Proximity {
-                left,
-                distance,
-                right,
-            } => proximity(&field, schema, left, distance, right)?,
+            pdb::Query::Proximity { clause } => proximity(&field, schema, clause)?,
             pdb::Query::TokenizedPhrase {
                 phrase,
                 slop,
@@ -782,7 +827,7 @@ impl pdb::Query {
 
     pub fn need_scores(&self) -> bool {
         match self {
-            pdb::Query::MoreLikeThis { .. } => true,
+            pdb::Query::MoreLikeThis { .. } | pdb::Query::MoreLikeThisDocument { .. } => true,
             pdb::Query::ScoreAdjusted { query, .. } => query.need_scores(),
             _ => false,
         }
@@ -823,6 +868,7 @@ impl pdb::Query {
                 _ => query.is_constant_score(),
             },
             pdb::Query::MoreLikeThis { .. }
+            | pdb::Query::MoreLikeThisDocument { .. }
             | pdb::Query::UnclassifiedString { .. }
             | pdb::Query::UnclassifiedArray { .. }
             | pdb::Query::FuzzyTerm { .. }
@@ -876,6 +922,7 @@ impl pdb::Query {
             | pdb::Query::PhraseArray { .. } => false,
 
             pdb::Query::MoreLikeThis { .. }
+            | pdb::Query::MoreLikeThisDocument { .. }
             | pdb::Query::Parse { .. }
             | pdb::Query::ParseWithField { .. }
             | pdb::Query::Match { .. }
@@ -902,6 +949,7 @@ impl pdb::Query {
             pdb::Query::FuzzyTerm { .. }
             | pdb::Query::Regex { .. }
             | pdb::Query::MoreLikeThis { .. }
+            | pdb::Query::MoreLikeThisDocument { .. }
             | pdb::Query::RegexPhrase { .. } => true,
 
             // A match builds one fuzzy automaton per token, but only for a non-zero distance.
@@ -910,6 +958,11 @@ impl pdb::Query {
             }
 
             pdb::Query::ParseWithField { fuzzy_data, .. } => fuzzy_data.is_some(),
+
+            // A regex clause scans the term dictionary, like a regex query does. A regex that only
+            // excludes is expanded for the estimate, up to its `max_expansions` terms, since the
+            // regex heuristic would say nothing about the include it narrows.
+            pdb::Query::Proximity { clause } => clause.matches_regex(),
 
             pdb::Query::ScoreAdjusted { query, .. } => query.is_expensive_to_estimate(),
 
@@ -937,7 +990,9 @@ impl pdb::Query {
         };
 
         match self {
-            pdb::Query::MoreLikeThis { .. } => Some(crate::MORE_LIKE_THIS_SELECTIVITY),
+            pdb::Query::MoreLikeThis { .. } | pdb::Query::MoreLikeThisDocument { .. } => {
+                Some(crate::MORE_LIKE_THIS_SELECTIVITY)
+            }
             pdb::Query::FuzzyTerm { distance, .. } => {
                 Some(fuzzy_selectivity(distance.unwrap_or(1)))
             }
@@ -954,6 +1009,7 @@ impl pdb::Query {
             pdb::Query::ParseWithField { .. } => Some(FUZZY_LOW_SELECTIVITY),
 
             pdb::Query::Regex { .. } | pdb::Query::RegexPhrase { .. } => Some(REGEX_SELECTIVITY),
+            pdb::Query::Proximity { clause } if clause.matches_regex() => Some(REGEX_SELECTIVITY),
 
             pdb::Query::ScoreAdjusted { query, .. } => query.estimated_selectivity(),
 
@@ -991,11 +1047,9 @@ impl InOutFuncs for pdb::Query {
 fn proximity(
     field: &FieldName,
     schema: &SearchIndexSchema,
-    left: ProximityClause,
-    distance: ProximityDistance,
-    right: ProximityClause,
+    clause: ProximityClause,
 ) -> anyhow::Result<Box<dyn Query>> {
-    if left.is_empty() || right.is_empty() {
+    if clause.is_empty() {
         return Ok(Box::new(EmptyQuery));
     }
 
@@ -1004,8 +1058,7 @@ fn proximity(
         .ok_or(QueryError::NonIndexedField(field.clone()))?
         .with_positions()?;
 
-    let prox = ProximityQuery::new(search_field.field(), left, distance, right);
-    Ok(Box::new(prox))
+    Ok(Box::new(ProximityQuery::new(search_field.field(), clause)))
 }
 
 fn term_set(
@@ -1039,7 +1092,8 @@ fn term_set(
             index_created_by_version,
         )
         .expect("could not convert argument to search term")
-    })))
+    }))
+    .with_exact_fast_field(search_field.exact_fast_field_for_term_set()))
 }
 
 fn term(
@@ -3122,9 +3176,17 @@ pub(super) fn parse_tantivy_query(
         let mut ast = query_grammar::parse_query(query_string)
             .map_err(|_| QueryError::GrammarParseError(query_string.to_string()))?;
         rewrite_field_literals(&mut ast, parser, schema, index_created_by_version, lenient)?;
-        let parsed_query = parser
-            .build_query_from_user_input_ast(ast)
-            .map_err(|err| QueryError::ParseError(err, query_string.to_string()))?;
+        let parsed_query =
+            parser
+                .build_query_from_user_input_ast(ast)
+                .map_err(|err| match err {
+                    QueryParserError::FieldDoesNotHavePositionsIndexed(field) => {
+                        QueryError::PositionsRequired {
+                            field: field.into(),
+                        }
+                    }
+                    err => QueryError::ParseError(err, query_string.to_string()),
+                })?;
         Ok(parsed_query)
     }
 }
@@ -3497,11 +3559,111 @@ fn phrase_to_pg_micros_string(
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
+    use super::pdb;
     use super::pdb::FuzzyData;
     use super::{PhraseRewrite, rewrite_phrase};
     use crate::api::version::{NUMERIC_BYTES_SORTABLE_NEGATIVES_VERSION, Version};
+    use crate::query::SearchQueryInput;
+    use crate::query::proximity::{ProximityClause, ProximityDistance};
     use crate::schema::SearchFieldType;
     use pgrx::prelude::*;
+    use serde_json::{Value, json};
+
+    /// How releases before `Proximity { clause }` serialized `pdb.proximity('a', 3, 'b')`.
+    fn legacy() -> Value {
+        json!({"proximity": {"left": {"term": "a"}, "distance": {"any_order": 3}, "right": {"term": "b"}}})
+    }
+
+    fn expected() -> pdb::Query {
+        pdb::Query::Proximity {
+            clause: ProximityClause::Proximity {
+                left: Box::new(ProximityClause::Term("a".into())),
+                distance: ProximityDistance::AnyOrder(3),
+                right: Box::new(ProximityClause::Term("b".into())),
+            },
+        }
+    }
+
+    fn cbor(value: &Value) -> Vec<u8> {
+        serde_cbor::to_vec(value).unwrap()
+    }
+
+    #[pg_test]
+    fn proximity_reads_the_legacy_shape() {
+        assert_eq!(
+            serde_json::from_value::<pdb::Query>(legacy()).unwrap(),
+            expected()
+        );
+        assert_eq!(
+            serde_cbor::from_slice::<pdb::Query>(&cbor(&legacy())).unwrap(),
+            expected()
+        );
+    }
+
+    #[pg_test]
+    fn proximity_reads_a_legacy_fielded_query() {
+        let mut fielded = legacy();
+        fielded["proximity"]["field"] = json!("t");
+        let decoded = [
+            serde_json::from_value::<SearchQueryInput>(fielded.clone()).unwrap(),
+            serde_cbor::from_slice::<SearchQueryInput>(&cbor(&fielded)).unwrap(),
+        ];
+        for input in decoded {
+            let SearchQueryInput::FieldedQuery { field, query } = input else {
+                panic!("not a fielded query: {input:?}");
+            };
+            assert_eq!(serde_json::to_value(&field).unwrap(), json!("t"));
+            assert_eq!(query, expected());
+        }
+    }
+
+    #[pg_test]
+    fn proximity_round_trips() {
+        let json = serde_json::to_value(expected()).unwrap();
+        assert_eq!(
+            json,
+            json!({"proximity": {"clause": {"proximity": {"left": {"term": "a"}, "distance": {"any_order": 3}, "right": {"term": "b"}}}}})
+        );
+        assert_eq!(
+            serde_json::from_value::<pdb::Query>(json).unwrap(),
+            expected()
+        );
+        assert_eq!(
+            serde_cbor::from_slice::<pdb::Query>(&serde_cbor::to_vec(&expected()).unwrap())
+                .unwrap(),
+            expected()
+        );
+    }
+
+    #[pg_test]
+    fn proximity_not_round_trips() {
+        let not = |pre_distance, post_distance| pdb::Query::Proximity {
+            clause: ProximityClause::Not {
+                include: Box::new(ProximityClause::Term("a".into())),
+                exclude: Box::new(ProximityClause::Term("b".into())),
+                pre_distance,
+                post_distance,
+            },
+        };
+        // without a distance, the key is left out
+        assert_eq!(
+            serde_json::to_value(not(None, Some(0))).unwrap(),
+            json!({"proximity": {"clause": {"not": {"include": {"term": "a"}, "exclude": {"term": "b"}, "post_distance": 0}}}})
+        );
+        for query in [not(None, None), not(Some(2), None), not(None, Some(0))] {
+            let bytes = serde_cbor::to_vec(&query).unwrap();
+            assert_eq!(serde_cbor::from_slice::<pdb::Query>(&bytes).unwrap(), query);
+        }
+    }
+
+    #[pg_test]
+    fn proximity_rejects_a_mixed_shape() {
+        let mut mixed = legacy();
+        mixed["proximity"]["clause"] = json!({"term": "c"});
+        assert!(serde_json::from_value::<pdb::Query>(mixed).is_err());
+        let incomplete = json!({"proximity": {"left": {"term": "a"}}});
+        assert!(serde_json::from_value::<pdb::Query>(incomplete).is_err());
+    }
 
     #[pg_test]
     fn numeric_phrase_rewrite_uses_physical_representation() {
@@ -3641,7 +3803,7 @@ mod tests {
 
         Spi::run(
             "CREATE TABLE term_positions (id BIGINT, title TEXT);
-             CREATE INDEX term_positions_idx ON term_positions USING bm25 (id, title);",
+             CREATE INDEX term_positions_idx ON term_positions USING paradedb (id, title);",
         )
         .unwrap();
         let oid = Spi::get_one::<pg_sys::Oid>("SELECT 'term_positions_idx'::regclass::oid")

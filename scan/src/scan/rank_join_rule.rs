@@ -59,15 +59,22 @@
 //! 3. **Gate 3 (Cardinality, Unscored Selectivity & Initial Window Scaling)**:
 //!    - Requires `K <= 1,000` ([`MAX_RANK_JOIN_K`]), estimated rows `>=`
 //!      `paradedb.rank_join_min_rows` on every joined input, and worst-case candidate survival
-//!      `sa_survival >= paradedb.rank_join_unscored_selectivity_threshold` (default `0.08`,
-//!      [`crate::gucs::UNSCORED_SELECTIVITY_THRESHOLD`]) across unscored (`RA`) inputs of
-//!      single-sided (`NRJN`) joins and peer `base_query` filters of `ScanMode::Disjunctive` joins.
+//!      `sa_survival >= threshold` across unscored (`RA`) inputs of single-sided (`NRJN`) joins
+//!      and peer `base_query` filters of `ScanMode::Disjunctive` joins, where `threshold` is:
+//!      - `paradedb.rank_join_unscored_selectivity_threshold` (default `0.08`,
+//!        [`crate::gucs::UNSCORED_SELECTIVITY_THRESHOLD`]) for BM25/field and two-sided joins,
+//!      - `paradedb.vector_rank_join_unscored_selectivity_threshold` (default `0.40`,
+//!        [`crate::gucs::VECTOR_UNSCORED_SELECTIVITY_THRESHOLD`]) for single-sided vector joins
+//!        with fixed-width keys or `< 1,000,000` estimated string/bytes build rows, capped back to
+//!        `paradedb.rank_join_unscored_selectivity_threshold` when a string/bytes/dictionary join
+//!        key's estimated build cardinality is `>= 1,000,000`
+//!        ([`VECTOR_STRING_KEY_MAX_LAZY_SORT_BUILD_ROWS`]).
 //!    - Scales each `SA` leaf's `initial_window` inversely by the product of its peer subtrees'
 //!      [`RaSelectivity`] (and any `ScanMode::Tagged` selectivity) via
 //!      [`TopKSelectivity::compute_initial_window`], excluding the leaf's own `base_query`
 //!      because its `SA` scan already applies it.
 //!    - When `RankJoinExec` is declined on a single-sided top-K join (e.g. when the unscored
-//!      build side is selective `< paradedb.rank_join_unscored_selectivity_threshold`, or for
+//!      build side is selective below the effective threshold, or for
 //!      `OrderByFeature::VectorDistance` when `K > 1,000` or `paradedb.enable_rank_join = false`),
 //!      [`try_rewrite_lazy_sort_probe_join`] places the sorted branch on the probe (right) side of
 //!      `HashJoinExec` (`PartitionMode::Partitioned` when range co-partitioned, or
@@ -77,14 +84,12 @@
 //!      (allowing `LimitPushdown` to push `fetch=K` directly into `HashJoinExec`), and configures
 //!      the probe leaf scan with `LazySortConfig` (`LazyParallelMode::WorkerPool`).
 //!    - For `OrderByFeature::Score` and `OrderByFeature::Field`, [`try_rewrite_lazy_sort_probe_join`]
-//!      is gated on the selective build side fitting within
-//!      `paradedb.hash_join_inlist_pushdown_max_distinct_values` and
-//!      `paradedb.hash_join_inlist_pushdown_max_size`, and the probe leaf supporting indexed
-//!      `InList` pushdown on the join keys (falling through to standard `HashJoinExec` +
-//!      `SortExec(TopK)` otherwise). For `OrderByFeature::VectorDistance` (which has no
-//!      non-`lazy_sort` scan fallback until <https://github.com/paradedb/paradedb/issues/7496>),
-//!      Gate 3 keeps `RankJoinExec` when `sa_survival < threshold` unless the selective build side
-//!      is estimated to fit `HashJoinExec` `InList` pushdown.
+//!      requires single-column equi-join keys along the probe spine whose probe leaf columns
+//!      support dynamic filter pushdown (`TermSetQuery` / `TermPredicateQuery`), falling through to
+//!      standard `HashJoinExec` + `SortExec(TopK)` otherwise. For `OrderByFeature::VectorDistance`
+//!      (which has no non-`lazy_sort` scan fallback until
+//!      <https://github.com/paradedb/paradedb/issues/7496>), Gate 3 keeps `RankJoinExec` when
+//!      `sa_survival < threshold` unless the probe join keys support dynamic filter pushdown.
 //!
 //! # Why Physical-Time Optimization & Tag Elision (`ScanMode::Tagged` -> `ScanMode::Disjunctive`)
 //!
@@ -185,6 +190,16 @@ const MAX_RANK_JOIN_K: usize = 1_000;
 /// to scan the weaker-scored input to completion.
 const SCORE_BALANCE_THRESHOLD: f64 = 0.20;
 
+/// Maximum estimated build-side rows on a string/bytes/dictionary join key before a single-sided
+/// vector join caps `paradedb.vector_rank_join_unscored_selectivity_threshold` back to
+/// `paradedb.rank_join_unscored_selectivity_threshold` so large string-dictionary decodes stay
+/// on `RankJoinExec` rather than materializing millions of strings into a `HashJoinExec` build
+/// side.
+///
+/// Revisit once <https://github.com/quickwit-oss/tantivy/issues/3298> reduces string dictionary
+/// decode cost.
+const VECTOR_STRING_KEY_MAX_LAZY_SORT_BUILD_ROWS: u64 = 1_000_000;
+
 /// Physical optimizer rule that replaces top-K scored `HashJoinExec`s with `RankJoinExec`.
 #[derive(Debug, Default)]
 pub struct RankJoinRule;
@@ -284,8 +299,9 @@ pub enum RankJoinDeclineReason {
     /// Cross-table `OR` join has a single-sided score `ORDER BY` that omits `pdb.score(...)`
     /// from one or more joined sides.
     DisjunctiveSingleSidedScoreSort,
-    /// Cross-table `OR` join has a score `ORDER BY` (e.g. a pure product `s_l * s_r`) that
-    /// does not remain positive when only one side matches.
+    /// Cross-table `OR` join has a score `ORDER BY` (e.g. a positive constant offset
+    /// `s_l + s_r + 1`) that fails disjunctive positivity
+    /// (`f(s_l, s_r) > 0 <=> s_l > 0 || s_r > 0`).
     DisjunctiveCombinerNotPositive,
     /// Join operator or join type is not supported by `RankJoinExec`.
     UnsupportedJoinType(JoinType),
@@ -342,7 +358,7 @@ impl std::fmt::Display for RankJoinDeclineReason {
             ),
             Self::DisjunctiveCombinerNotPositive => write!(
                 f,
-                "ORDER BY score expression must be positive when only one branch of a cross-table OR matches"
+                "ORDER BY score expression on a cross-table OR join must be positive if and only if at least one branch matches"
             ),
             Self::UnsupportedJoinType(join_type) => {
                 write!(f, "{join_type} join is not supported by RankJoinExec")
@@ -424,19 +440,114 @@ struct RaSelectivity(TopKSelectivity);
 struct SaSurvival(TopKSelectivity);
 
 /// Whether Gate 3 enforces `paradedb.rank_join_unscored_selectivity_threshold` immediately inside
-/// [`SubtreeScoreStats::combine`] or defers the check to [`try_rewrite_under_sort`] until
-/// `InList` pushdown fit is verified.
+/// [`SubtreeScoreStats::combine`] or defers the check to [`try_rewrite_under_sort`].
 ///
-/// TODO(<https://github.com/paradedb/paradedb/issues/7496>): Remove `DeferUntilInListCheck` once
-/// cluster-ordered `pdb.vector_score` scans with Top-K dynamic filter pushdown land, so vector
-/// joins share the same 3-way fallback as `Score` and `Field` joins.
+/// Single-sided vector joins defer to [`try_rewrite_under_sort`] both so
+/// [`effective_unscored_selectivity_threshold`] can apply
+/// `paradedb.vector_rank_join_unscored_selectivity_threshold` (and the root
+/// `max_string_key_build_rows` cap) and, until <https://github.com/paradedb/paradedb/issues/7496>
+/// lands, so `RankJoinExec` is kept when [`try_rewrite_lazy_sort_probe_join`] cannot push the
+/// join filter into Tantivy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectivityGate {
     /// Enforce `sa_survival >= threshold` immediately (`Score`, `Field`, and two-sided joins).
     Enforce,
-    /// Defer `sa_survival >= threshold` on single-sided vector joins so `RankJoinExec` is kept
-    /// when [`try_rewrite_lazy_sort_probe_join`] cannot push an `InList`.
-    DeferUntilInListCheck,
+    /// Defer `sa_survival >= threshold` to [`try_rewrite_under_sort`] on single-sided vector joins
+    /// so the vector selectivity threshold / large string-key cap and dynamic filter pushdown
+    /// eligibility are evaluated at the root.
+    DeferUntilProbeCheck,
+}
+
+/// Maximum total document count (`PgSearchScanPlan::total_docs`) among leaves in a subtree,
+/// combined with [`RaSelectivity`] to estimate the build-side cardinality of an unscored join
+/// subtree (e.g. `u JOIN p` scales with `p.total_docs * (u_sel * p_sel)` rather than
+/// `min(u.est, p.est)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MaxLeafTotalDocs(u64);
+
+/// Maximum estimated build-side row count across any join in a subtree whose equi-join keys
+/// include a string, bytes, or dictionary column (`is_string_like_field`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct StringKeyBuildRows(u64);
+
+/// Whether a `HashJoinExec` joins on any string/bytes/dictionary column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinKeyKind {
+    FixedWidth,
+    StringLike,
+}
+
+/// Primary ordering family of a `RankJoinExec` subtree for Gate 3 selectivity calibration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RankOrderingKind {
+    ScoreOrField,
+    VectorDistance,
+}
+
+/// Configured selectivity cutoffs from `paradedb.rank_join_unscored_selectivity_threshold` and
+/// `paradedb.vector_rank_join_unscored_selectivity_threshold`.
+#[derive(Debug, Clone, Copy)]
+struct UnscoredSelectivityThresholds {
+    score_or_field: TopKSelectivity,
+    vector: TopKSelectivity,
+}
+
+impl UnscoredSelectivityThresholds {
+    fn from_gucs() -> Self {
+        Self {
+            score_or_field: TopKSelectivity(crate::gucs::rank_join_unscored_selectivity_threshold()),
+            vector: TopKSelectivity(crate::gucs::vector_rank_join_unscored_selectivity_threshold()),
+        }
+    }
+}
+
+/// Computes the effective Gate 3 selectivity cutoff for a single-sided top-K join.
+///
+/// Single-sided vector joins use `paradedb.vector_rank_join_unscored_selectivity_threshold`
+/// (default `0.40`) for numeric keys and small (`< 1M` row) string/bytes builds, and cap back to
+/// `paradedb.rank_join_unscored_selectivity_threshold` (`0.08`) when a string/bytes join key's
+/// build side is estimated at `>= 1M` rows (unless the vector threshold is explicitly set to
+/// `1.0` to force `lazy_sort` probe joins).
+fn effective_unscored_selectivity_threshold(
+    ordering_kind: RankOrderingKind,
+    string_key_build_rows: StringKeyBuildRows,
+    thresholds: UnscoredSelectivityThresholds,
+) -> f64 {
+    match ordering_kind {
+        RankOrderingKind::ScoreOrField => thresholds.score_or_field.0,
+        RankOrderingKind::VectorDistance => {
+            let vector = thresholds.vector.0;
+            if vector >= 1.0 {
+                return vector;
+            }
+            if string_key_build_rows.0 >= VECTOR_STRING_KEY_MAX_LAZY_SORT_BUILD_ROWS {
+                vector.min(thresholds.score_or_field.0)
+            } else {
+                vector
+            }
+        }
+    }
+}
+
+fn classify_hash_join_key_kind(join: &HashJoinExec) -> JoinKeyKind {
+    let left_schema = join.left().schema();
+    let right_schema = join.right().schema();
+    let has_string_key = join.on().iter().any(|(l, r)| {
+        let left_is_str = l
+            .downcast_ref::<Column>()
+            .and_then(|c| left_schema.fields().get(c.index()))
+            .is_some_and(|f| crate::scan::pre_filter::is_string_like_field(f));
+        let right_is_str = r
+            .downcast_ref::<Column>()
+            .and_then(|c| right_schema.fields().get(c.index()))
+            .is_some_and(|f| crate::scan::pre_filter::is_string_like_field(f));
+        left_is_str || right_is_str
+    });
+    if has_string_key {
+        JoinKeyKind::StringLike
+    } else {
+        JoinKeyKind::FixedWidth
+    }
 }
 
 /// Statistics and score range for a join input subtree used by Gates 2 and 3
@@ -444,14 +555,22 @@ enum SelectivityGate {
 #[derive(Debug, Clone, Copy)]
 struct SubtreeScoreStats {
     estimated_rows: u64,
+    max_leaf_total_docs: MaxLeafTotalDocs,
     ra_selectivity: RaSelectivity,
     sa_survival: SaSurvival,
+    max_string_key_build_rows: StringKeyBuildRows,
     tagged_selectivity: Option<TopKSelectivity>,
     score_min: f64,
     score_max: f64,
 }
 
 impl SubtreeScoreStats {
+    fn estimated_build_rows(&self) -> u64 {
+        (self.max_leaf_total_docs.0 as f64 * self.ra_selectivity.0.0)
+            .round()
+            .max(0.0) as u64
+    }
+
     /// Verifies Gate 1 (non-constant BM25 score when `is_score_sort` is true) and computes
     /// `[0.0, score_max]` for a leaf scan.
     pub fn from_leaf_queries(
@@ -459,6 +578,7 @@ impl SubtreeScoreStats {
         base_query: &SearchQueryInput,
         disjunct_queries: &[Arc<SearchQueryInput>],
         estimated_rows: u64,
+        total_docs: MaxLeafTotalDocs,
     ) -> Option<Self> {
         // TODO: Remove this constant-score restriction once `RankJoinExec` and `LazySortExec`
         // can handle constant-score inputs (e.g. `pdb.all()` or negated predicates lowered to
@@ -488,8 +608,10 @@ impl SubtreeScoreStats {
         };
         Some(Self {
             estimated_rows,
+            max_leaf_total_docs: total_docs,
             ra_selectivity: RaSelectivity(TopKSelectivity::ALL),
             sa_survival: SaSurvival(TopKSelectivity::ALL),
+            max_string_key_build_rows: StringKeyBuildRows(0),
             tagged_selectivity: None,
             score_min: 0.0,
             score_max,
@@ -508,13 +630,15 @@ impl SubtreeScoreStats {
         }
     }
 
-    /// Verifies Gate 2 (score balance when both sides are scored) and Gate 3 (`min_rows` and
-    /// `paradedb.rank_join_unscored_selectivity_threshold`), and computes the combined
+    /// Verifies Gate 2 (score balance when both sides are scored) and Gate 3 (`min_rows`, plus
+    /// `paradedb.rank_join_unscored_selectivity_threshold` unless deferred via
+    /// [`SelectivityGate::DeferUntilProbeCheck`]), and computes the combined
     /// `[score_min, score_max]` across `combiner`.
     fn combine(
         combiner: &ScoreCombiner,
         left: Self,
         right: Self,
+        join_key_kind: JoinKeyKind,
         min_rows: usize,
         selectivity_gate: SelectivityGate,
     ) -> std::result::Result<Self, RankJoinDeclineReason> {
@@ -551,6 +675,7 @@ impl SubtreeScoreStats {
         }
 
         let min_matched = left.estimated_rows.min(right.estimated_rows);
+        let max_leaf_total_docs = left.max_leaf_total_docs.max(right.max_leaf_total_docs);
         let ra_selectivity = RaSelectivity(left.ra_selectivity.0.and(right.ra_selectivity.0));
         let sa_survival = match (uses_left, uses_right) {
             (true, false) => SaSurvival(left.sa_survival.0.and(right.ra_selectivity.0)),
@@ -562,6 +687,19 @@ impl SubtreeScoreStats {
             }
             (false, false) => SaSurvival(TopKSelectivity::ALL),
         };
+        let unscored_string_build_rows = match (uses_left, uses_right, join_key_kind) {
+            (true, false, JoinKeyKind::StringLike) => {
+                StringKeyBuildRows(right.estimated_build_rows())
+            }
+            (false, true, JoinKeyKind::StringLike) => {
+                StringKeyBuildRows(left.estimated_build_rows())
+            }
+            _ => StringKeyBuildRows(0),
+        };
+        let max_string_key_build_rows = left
+            .max_string_key_build_rows
+            .max(right.max_string_key_build_rows)
+            .max(unscored_string_build_rows);
         let tagged_selectivity =
             Self::combine_tagged(left.tagged_selectivity, right.tagged_selectivity);
 
@@ -601,8 +739,10 @@ impl SubtreeScoreStats {
         ];
         Ok(Self {
             estimated_rows: min_matched,
+            max_leaf_total_docs,
             ra_selectivity,
             sa_survival,
+            max_string_key_build_rows,
             tagged_selectivity,
             score_min: corners.into_iter().fold(f64::INFINITY, f64::min),
             score_max: corners.into_iter().fold(f64::NEG_INFINITY, f64::max),
@@ -637,16 +777,8 @@ struct DecomposedJoinScore {
     combiner: ScoreCombiner,
 }
 
-fn non_vector_probe_eligibility(k: usize) -> NonVectorProbeEligibility {
-    let std_cap = crate::gucs::InListPushdownMode::Standard.max_distinct_values();
-    if crate::gucs::enable_rank_join() && k <= MAX_RANK_JOIN_K && std_cap > 0 {
-        NonVectorProbeEligibility::Eligible
-    } else {
-        NonVectorProbeEligibility::Disallowed
-    }
-}
-
-/// Walks down from `SortExec` through pass-through nodes to find, verify (Gates 1, 2, and 3),
+/// Walks down from a top-K consumer (`SortExec` in `RankJoinRule`, or `AggregateExec` in
+/// `VectorDistinctRule`) through pass-through nodes to find, verify (Gates 1, 2, and 3),
 /// and rewrite an eligible `HashJoinExec` subtree into `RankJoinExec` in a single pass, or falls
 /// back to [`try_rewrite_lazy_sort_probe_join`] when `RankJoinExec` is declined on a single-sided
 /// top-K join.
@@ -663,14 +795,14 @@ fn non_vector_probe_eligibility(k: usize) -> NonVectorProbeEligibility {
 /// selectivity-driven join tree topology chosen by PostgreSQL (`collect_join_sources_join_rel`).
 /// In multi-way joins:
 /// - For single-sided (`NRJN`) sorts (`A JOIN B JOIN C` sorted by `C`), if PostgreSQL groups the
-///   two unscored relations first as `(A JOIN B) JOIN C`, `try_rewrite_unscored_branch` rejects the
-///   rewrite because the unscored side is a `HashJoinExec` rather than a single leaf scan, whereas
-///   reordering to `((C JOIN B) JOIN A)` places the sorted leaf `C` at the base of a left-deep
-///   `RankJoinExec` chain that probes `B` and `A` via `RA`.
+///   two unscored relations first as `(A JOIN B) JOIN C`, `try_rewrite_unscored_branch` rewrites
+///   the unscored side into a nested `RA`-only `RankJoinExec`, whereas reordering to
+///   `((C JOIN B) JOIN A)` can place the more selective unscored relation first so `C` probes it
+///   before probing the broader relation.
 /// - For multi-sided scored joins, ordering joins by score contribution / rank correlation and
 ///   fanout (rather than pure filter selectivity) would tighten the top-K threshold earlier and
 ///   reduce wasted `SA` window expansions and `RA` point lookups.
-fn try_rewrite_under_sort(
+pub(crate) fn try_rewrite_under_sort(
     node: &Arc<dyn ExecutionPlan>,
     required_ordering: &LexOrdering,
     k: usize,
@@ -678,10 +810,9 @@ fn try_rewrite_under_sort(
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let mut eager_fields = Vec::new();
     let mut decline_reason = None;
-    let non_vector_eligibility = non_vector_probe_eligibility(k);
     if crate::gucs::enable_rank_join() {
         let selectivity_gate = if any_scan(node, |s| s.vector_order_by().is_some()) {
-            SelectivityGate::DeferUntilInListCheck
+            SelectivityGate::DeferUntilProbeCheck
         } else {
             SelectivityGate::Enforce
         };
@@ -694,14 +825,23 @@ fn try_rewrite_under_sort(
             &mut eager_fields,
         ) {
             Ok((rewritten, root_stats)) => {
-                let threshold = crate::gucs::rank_join_unscored_selectivity_threshold();
-                let below_threshold = min_rows > 0 && root_stats.sa_survival.0.0 < threshold;
                 let is_vector_rank_join = any_scan(&rewritten, |s| {
                     s.lazy_sort()
                         .and_then(|ls| ls.orderby_info.as_ref())
                         .and_then(|obs| obs.first())
                         .is_some_and(OrderByInfo::is_vector_distance)
                 });
+                let ordering_kind = if is_vector_rank_join {
+                    RankOrderingKind::VectorDistance
+                } else {
+                    RankOrderingKind::ScoreOrField
+                };
+                let threshold = effective_unscored_selectivity_threshold(
+                    ordering_kind,
+                    root_stats.max_string_key_build_rows,
+                    UnscoredSelectivityThresholds::from_gucs(),
+                );
+                let below_threshold = min_rows > 0 && root_stats.sa_survival.0.0 < threshold;
                 if below_threshold && !is_vector_rank_join {
                     decline_reason = Some(RankJoinDeclineReason::LowUnscoredSelectivity {
                         selectivity: root_stats.sa_survival.0.0,
@@ -711,7 +851,7 @@ fn try_rewrite_under_sort(
                     // TODO(<https://github.com/paradedb/paradedb/issues/7496>): Once
                     // cluster-ordered `pdb.vector_score` scans with Top-K dynamic filter pushdown
                     // exist, decline `RankJoinExec` uniformly on `below_threshold` without
-                    // checking `VectorProbePolicy::RequireInListFit`.
+                    // checking `ProbePushdownState::RequireAll`.
                     if below_threshold {
                         let mut probe_eager_fields = Vec::new();
                         if let Some(probe_plan) = try_rewrite_lazy_sort_probe_join(
@@ -722,8 +862,7 @@ fn try_rewrite_under_sort(
                                 k,
                                 level: BranchLevel::RootJoin,
                                 min_rows,
-                                non_vector_eligibility,
-                                vector_policy: VectorProbePolicy::RequireInListFit,
+                                pushdown_state: ProbePushdownState::RequireAll,
                                 unpushed_join_selectivity: TopKSelectivity::ALL,
                             },
                             &mut probe_eager_fields,
@@ -755,6 +894,11 @@ fn try_rewrite_under_sort(
         }
     }
     eager_fields.clear();
+    let pushdown_state = if crate::gucs::enable_rank_join() && k <= MAX_RANK_JOIN_K {
+        ProbePushdownState::IntactOrVectorFallback
+    } else {
+        ProbePushdownState::LostForVectorFallback
+    };
     if let Some(rewritten) = try_rewrite_lazy_sort_probe_join(
         node,
         required_ordering,
@@ -763,8 +907,7 @@ fn try_rewrite_under_sort(
             k,
             level: BranchLevel::RootJoin,
             min_rows,
-            non_vector_eligibility,
-            vector_policy: VectorProbePolicy::AllowUnpushedFallback,
+            pushdown_state,
             unpushed_join_selectivity: TopKSelectivity::ALL,
         },
         &mut eager_fields,
@@ -1254,12 +1397,16 @@ fn apply_sa_initial_window(
     replace_children_if_necessary(plan, new_children)
 }
 
-fn collect_decode_tiebreaker_fields(
+/// Collects the deferred `decode` fields referenced by any sort key in `ordering` so
+/// `make_fields_eager` can decode them at the leaf scan. This includes the primary sort key, which
+/// is deferred when it is a string or bytes column (see `resolve_scan_sort_key_order_by`):
+/// a deferred column emits per-segment term ordinals, which are not comparable across segments.
+fn collect_decode_sort_fields(
     decode: &TantivyDecodeExec,
     ordering: &LexOrdering,
     out: &mut Vec<PhysicalDeferredField>,
 ) {
-    for sort_expr in ordering.iter().skip(1) {
+    for sort_expr in ordering.iter() {
         for col in collect_columns(&sort_expr.expr) {
             if let Some(field) = decode
                 .deferred_fields()
@@ -1302,7 +1449,7 @@ fn try_rewrite_scored_branch(
             eager_fields,
         )?;
         if let Some(decode) = node.downcast_ref::<TantivyDecodeExec>() {
-            collect_decode_tiebreaker_fields(decode, required_ordering, eager_fields);
+            collect_decode_sort_fields(decode, required_ordering, eager_fields);
         }
         let rebuilt = replace_children_if_necessary(Arc::clone(node), vec![new_child])?;
         return Ok((rebuilt, stats));
@@ -1355,9 +1502,11 @@ fn try_rewrite_scored_branch(
     // Tagless disjunctive (`ScanMode::Disjunctive`) joins require `combiner` to satisfy
     // disjunctive positivity (`f(s_l, s_r) > 0 <=> s_l > 0 || s_r > 0`), rejecting both
     // single-sided (`NRJN`) combiners (which remain on `ScanMode::Tagged` with the join's
-    // tag filter intact) and pure score products `s_l * s_r` or positive constant offsets
-    // (where a single-side match `(s_l > 0, 0)` would collapse to `0.0` or an unmatched
-    // `(0, 0)` pair would evaluate to `> 0.0`).
+    // tag filter intact) and positive constant offsets (where an unmatched `(0, 0)` pair
+    // would evaluate to `> 0.0`).
+    // TODO: Support additive constant offsets (e.g. `s_l + s_r + c`) on tagless disjunctive
+    // joins rather than declining (e.g. by tracking each child's zero-match baseline score or
+    // stripping order-preserving additive constants from the combiner).
     if has_disjunctive_scans && !decomposed.combiner.preserves_disjunctive_positivity() {
         return Err(if !uses_left || !uses_right {
             RankJoinDeclineReason::DisjunctiveSingleSidedScoreSort.into()
@@ -1452,6 +1601,7 @@ fn try_rewrite_scored_branch(
         &decomposed.combiner,
         left_stats,
         right_stats,
+        classify_hash_join_key_kind(join),
         ctx.min_rows,
         ctx.selectivity_gate,
     )?;
@@ -1680,6 +1830,16 @@ fn leaf_supports_key_sets(
     })
 }
 
+fn leaf_supports_probe_pushdown(
+    scan: &PgSearchScanPlan,
+    key_sets: &[Vec<Arc<dyn PhysicalExpr>>],
+) -> bool {
+    key_sets.iter().flatten().all(|key| {
+        key.downcast_ref::<Column>()
+            .is_some_and(|col| scan.supports_probe_dynamic_filter_column(col.index()))
+    })
+}
+
 /// Inspects and rewrites an unscored child branch of a single-sided (`NRJN`) join: either a
 /// leaf `PgSearchScanPlan` in `ScanMode::Standard` or `ScanMode::Tagged`, or a nested
 /// `HashJoinExec` whose parent join keys map cleanly to one child side for cascading `RA` lookups.
@@ -1701,9 +1861,6 @@ fn try_rewrite_unscored_branch(
         return Err(RankJoinDeclineReason::UnsupportedJoinKeys.into());
     }
     if let Some(join) = node.downcast_ref::<HashJoinExec>() {
-        if *join.join_type() != JoinType::Inner {
-            return Err(RankJoinDeclineReason::UnsupportedJoinType(*join.join_type()).into());
-        }
         check_hash_join_eligible(join)?;
         let (left_key_sets, right_key_sets) = route_join_key_sets(join, parent_key_sets, None)?
             .ok_or(RankJoinDeclineReason::UnsupportedJoinKeys)?;
@@ -1712,15 +1869,23 @@ fn try_rewrite_unscored_branch(
             try_rewrite_unscored_branch(join.left(), &left_key_sets, join_mode)?;
         let (new_right, right_stats) =
             try_rewrite_unscored_branch(join.right(), &right_key_sets, join_mode)?;
-        let stats = SubtreeScoreStats {
+        let max_leaf_total_docs = left_stats
+            .max_leaf_total_docs
+            .max(right_stats.max_leaf_total_docs);
+        let ra_selectivity = RaSelectivity(
+            left_stats
+                .ra_selectivity
+                .0
+                .and(right_stats.ra_selectivity.0),
+        );
+        let mut stats = SubtreeScoreStats {
             estimated_rows: left_stats.estimated_rows.min(right_stats.estimated_rows),
-            ra_selectivity: RaSelectivity(
-                left_stats
-                    .ra_selectivity
-                    .0
-                    .and(right_stats.ra_selectivity.0),
-            ),
+            max_leaf_total_docs,
+            ra_selectivity,
             sa_survival: SaSurvival(TopKSelectivity::ALL),
+            max_string_key_build_rows: left_stats
+                .max_string_key_build_rows
+                .max(right_stats.max_string_key_build_rows),
             tagged_selectivity: SubtreeScoreStats::combine_tagged(
                 left_stats.tagged_selectivity,
                 right_stats.tagged_selectivity,
@@ -1728,6 +1893,11 @@ fn try_rewrite_unscored_branch(
             score_min: 0.0,
             score_max: 0.0,
         };
+        if classify_hash_join_key_kind(join) == JoinKeyKind::StringLike {
+            stats.max_string_key_build_rows = stats
+                .max_string_key_build_rows
+                .max(StringKeyBuildRows(stats.estimated_build_rows()));
+        }
         let dummy_zero = zero_sort_expr(SortOptions {
             descending: true,
             nulls_first: false,
@@ -1739,7 +1909,7 @@ fn try_rewrite_unscored_branch(
             },
             join.on().to_vec(),
             join.filter().cloned(),
-            JoinType::Inner,
+            *join.join_type(),
             join.projection.as_deref().map(<[usize]>::to_vec),
             join_mode,
             RankJoinSortExprs {
@@ -1764,8 +1934,10 @@ fn try_rewrite_unscored_branch(
     };
     let stats = SubtreeScoreStats {
         estimated_rows: scan.planner_estimated_rows(),
+        max_leaf_total_docs: MaxLeafTotalDocs(scan.total_docs()),
         ra_selectivity: scan_ra_selectivity(scan, LeafRole::UnscoredRa),
         sa_survival: SaSurvival(TopKSelectivity::ALL),
+        max_string_key_build_rows: StringKeyBuildRows(0),
         tagged_selectivity,
         score_min: 0.0,
         score_max: 0.0,
@@ -1794,12 +1966,14 @@ fn try_rewrite_scored_leaf(
     let required_sort = &required_ordering[0];
     let order_by = resolve_scan_order_by(scan, required_sort, field_sort_policy)
         .ok_or(RankJoinDeclineReason::UnsupportedScoreExpression)?;
+    let total_docs = MaxLeafTotalDocs(scan.total_docs());
     let stats = match scan.scan_mode() {
         ScanMode::Standard { .. } => SubtreeScoreStats::from_leaf_queries(
             order_by.is_score(),
             scan.resolved_query(),
             &[],
             scan.planner_estimated_rows(),
+            total_docs,
         ),
         ScanMode::Tagged { base_query, .. } if !order_by.is_score() => {
             SubtreeScoreStats::from_leaf_queries(
@@ -1807,6 +1981,7 @@ fn try_rewrite_scored_leaf(
                 base_query,
                 &[],
                 scan.planner_estimated_rows(),
+                total_docs,
             )
             .map(|mut s| {
                 s.tagged_selectivity = scan.estimated_tagged_selectivity();
@@ -1821,6 +1996,7 @@ fn try_rewrite_scored_leaf(
             &SearchQueryInput::All,
             disjunct_queries,
             scan.planner_estimated_rows(),
+            total_docs,
         )
         .map(|mut s| {
             s.ra_selectivity = scan_ra_selectivity(scan, LeafRole::ScoredSa);
@@ -1861,31 +2037,27 @@ fn try_rewrite_scored_leaf(
     Ok((Arc::new(configured_scan), stats))
 }
 
-/// Whether non-vector (`OrderByFeature::Score` / `OrderByFeature::Field`) leaf sorts are
-/// eligible for [`try_rewrite_lazy_sort_probe_join`] along the current probe spine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NonVectorProbeEligibility {
-    Eligible,
-    Disallowed,
-}
-
-/// Controls how [`try_rewrite_lazy_sort_probe_join`] handles `OrderByFeature::VectorDistance`
-/// when build-side `InList` pushdown does not fit.
+/// Tracks whether dynamic join filter pushdown (`TermSetQuery` / `TermPredicateQuery`) holds along
+/// the probe spine of [`try_rewrite_lazy_sort_probe_join`].
 ///
 /// TODO(<https://github.com/paradedb/paradedb/issues/7496>): Once cluster-ordered
-/// `pdb.vector_score` scans with Top-K dynamic filter pushdown land, delete both this enum and
-/// [`NonVectorProbeEligibility`] so vector and non-vector single-sided joins share one uniform
-/// `InList`-fit check and fall through to `HashJoinExec` + `SortExec(TopK)` otherwise.
+/// `pdb.vector_score` scans with Top-K dynamic filter pushdown land, vector and non-vector
+/// single-sided joins can share `RequireAll` and fall through to `HashJoinExec` + `SortExec(TopK)`
+/// whenever pushdown is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VectorProbePolicy {
-    /// Require every join along the probe spine to fit `HashJoinExec` `InList` pushdown
-    /// (`LazySortProbe` distinct cap, `hash_join_inlist_pushdown_max_size`, and indexed join key),
-    /// returning `None` otherwise so [`try_rewrite_under_sort`] keeps [`RankJoinExec`].
-    RequireInListFit,
-    /// Allow unpushed `HashTableLookupExpr` / residual-filter fallback when [`RankJoinExec`] was
-    /// already declined for another reason (e.g. `k > MAX_RANK_JOIN_K`, `enable_rank_join = false`,
-    /// `BelowMinRows`, or a residual `JoinFilter`) and no non-`lazy_sort` vector scan exists yet.
-    AllowUnpushedFallback,
+enum ProbePushdownState {
+    /// Every join along the probe spine must support dynamic filter pushdown into the leaf
+    /// (`RankJoinExec` was otherwise eligible on a selective vector join; abort on failure so
+    /// [`RankJoinExec`] is preserved).
+    RequireAll,
+    /// Dynamic filter pushdown is intact along the probe spine (`Score`, `Field`, and `VectorDistance`
+    /// leaves are all eligible); if an upstream join cannot push down, transition to
+    /// [`Self::LostForVectorFallback`].
+    IntactOrVectorFallback,
+    /// Dynamic filter pushdown is unavailable (`enable_rank_join = false`, `k > MAX_RANK_JOIN_K`,
+    /// composite join key, or residual `JoinFilter`); only `OrderByFeature::VectorDistance` leaves
+    /// remain allowed because they have no non-`lazy_sort` scan yet (`#7496`).
+    LostForVectorFallback,
 }
 
 /// Top-down context threaded through [`try_rewrite_lazy_sort_probe_join`].
@@ -1894,8 +2066,7 @@ struct LazySortProbeContext {
     k: usize,
     level: BranchLevel,
     min_rows: usize,
-    non_vector_eligibility: NonVectorProbeEligibility,
-    vector_policy: VectorProbePolicy,
+    pushdown_state: ProbePushdownState,
     unpushed_join_selectivity: TopKSelectivity,
 }
 
@@ -1963,23 +2134,6 @@ fn wrap_with_pending_visibility(
     Ok(result)
 }
 
-/// Estimates an upper bound on the row count of a build-side subtree from its leaf
-/// `PgSearchScanPlan::planner_estimated_rows()`.
-fn estimate_subtree_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
-    if let Some(scan) = plan.downcast_ref::<PgSearchScanPlan>() {
-        return Some(scan.planner_estimated_rows());
-    }
-    if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
-        let left = estimate_subtree_rows(join.left())?;
-        let right = estimate_subtree_rows(join.right())?;
-        return Some(left.min(right));
-    }
-    if plan.children().len() == 1 {
-        return estimate_subtree_rows(plan.children()[0]);
-    }
-    None
-}
-
 /// Estimates the combined selectivity `[0.0, 1.0]` of a build-side subtree from its leaf
 /// `PgSearchScanPlan::estimated_selectivity()`.
 fn estimate_subtree_selectivity(plan: &Arc<dyn ExecutionPlan>) -> TopKSelectivity {
@@ -2004,8 +2158,7 @@ fn route_probe_join_key_sets(
     parent_key_sets: &[Vec<Arc<dyn PhysicalExpr>>],
     probe_side: ExprSide,
 ) -> Result<Option<JoinKeySets>> {
-    // DataFusion's `HashJoinExec` wraps composite join keys in `struct(col1, col2) IN (...)`,
-    // which `try_convert_in_list_to_query` cannot convert into a single-column `TermSetQuery`.
+    // Composite join keys are not yet pushed into Tantivy as `TermSetQuery` / `TermPredicateQuery`.
     if join.on().len() != 1 {
         return Ok(None);
     }
@@ -2059,35 +2212,7 @@ fn route_probe_join_key_sets(
     Ok(Some(routed))
 }
 
-/// Estimates per-row Arrow buffer memory (`Array::get_array_memory_size()`) of a build-side join
-/// key column when `HashJoinExec` checks `hash_join_inlist_pushdown_max_size`.
-fn estimated_inlist_key_bytes(data_type: &DataType) -> u64 {
-    if let Some(width) = data_type.primitive_width() {
-        return width as u64;
-    }
-    match data_type {
-        DataType::Boolean => 1,
-        DataType::FixedSizeBinary(n) => (*n).max(1) as u64,
-        // 16-byte `ByteView` (or offset) + ~36-byte payload (e.g. UUID string).
-        DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Utf8View
-        | DataType::Binary
-        | DataType::LargeBinary
-        | DataType::BinaryView
-        | DataType::Union(_, _) => 52,
-        _ => 32,
-    }
-}
-
-/// Updates `ctx` and routes `probe_key_sets` when descending into `probe_side` of `join`:
-/// - Disables non-vector probe eligibility if `join` has a residual `JoinFilter`, if
-///   `build_input`'s estimated rows exceed `InListPushdownMode::Standard` or
-///   `hash_join_inlist_pushdown_max_size`, or if the join keys cannot be routed as single-column
-///   `InList` dynamic filters.
-/// - Under [`VectorProbePolicy::RequireInListFit`], returns `Ok(None)` if `build_input` does not
-///   fit `InListPushdownMode::LazySortProbe` and `hash_join_inlist_pushdown_max_size`, or if the
-///   join keys cannot be routed as single-column `InList` dynamic filters.
+/// Updates `ctx` and routes `probe_key_sets` when descending into `probe_side` of `join`.
 fn advance_probe_join_context(
     ctx: LazySortProbeContext,
     join: &HashJoinExec,
@@ -2101,73 +2226,27 @@ fn advance_probe_join_context(
         .unpushed_join_selectivity
         .and(estimate_subtree_selectivity(build_input));
 
-    let single_equi_key = join.filter().is_none() && join.on().len() == 1;
-    let build_rows = estimate_subtree_rows(build_input);
-    let max_inlist_bytes = crate::gucs::hash_join_inlist_pushdown_max_size().max(0) as u64;
-    let key_bytes = join
-        .on()
-        .first()
-        .and_then(|(l, r)| {
-            let build_key = match probe_side {
-                ExprSide::RightOnly => l,
-                ExprSide::LeftOnly => r,
-                _ => return None,
-            };
-            build_key.data_type(&build_input.schema()).ok()
-        })
-        .map_or(32, |dt| estimated_inlist_key_bytes(&dt));
-
-    let std_cap = crate::gucs::InListPushdownMode::Standard.max_distinct_values() as u64;
-    if !single_equi_key
-        || std_cap == 0
-        || max_inlist_bytes == 0
-        || !build_rows.is_some_and(|rows| {
-            rows <= std_cap && rows.saturating_mul(key_bytes) <= max_inlist_bytes
-        })
+    let routed_keys = if child_ctx.pushdown_state != ProbePushdownState::LostForVectorFallback
+        && join.filter().is_none()
     {
-        child_ctx.non_vector_eligibility = NonVectorProbeEligibility::Disallowed;
-    }
-
-    if child_ctx.vector_policy == VectorProbePolicy::RequireInListFit {
-        let lazy_cap = crate::gucs::InListPushdownMode::LazySortProbe.max_distinct_values() as u64;
-        let part_count = if is_hash_join_range_co_partitioned(join)? {
-            build_input.output_partitioning().partition_count().max(1) as u64
-        } else {
-            1
-        };
-        let fits_vector = single_equi_key
-            && lazy_cap > 0
-            && max_inlist_bytes > 0
-            && build_rows.is_some_and(|rows| {
-                let per_part = rows.div_ceil(part_count);
-                per_part <= lazy_cap && per_part.saturating_mul(key_bytes) <= max_inlist_bytes
-            });
-        if !fits_vector {
+        route_probe_join_key_sets(join, probe_key_sets, probe_side)?
+    } else {
+        None
+    };
+    let Some(routed_keys) = routed_keys else {
+        if child_ctx.pushdown_state == ProbePushdownState::RequireAll {
             return Ok(None);
         }
-    }
-
-    let need_routed_keys = child_ctx.non_vector_eligibility == NonVectorProbeEligibility::Eligible
-        || child_ctx.vector_policy == VectorProbePolicy::RequireInListFit;
-    let routed_keys = if need_routed_keys {
-        if let Some(keys) = route_probe_join_key_sets(join, probe_key_sets, probe_side)? {
-            keys
-        } else {
-            child_ctx.non_vector_eligibility = NonVectorProbeEligibility::Disallowed;
-            if child_ctx.vector_policy == VectorProbePolicy::RequireInListFit {
-                return Ok(None);
-            }
-            Vec::new()
-        }
-    } else {
-        Vec::new()
+        child_ctx.pushdown_state = ProbePushdownState::LostForVectorFallback;
+        return Ok(Some((child_ctx, Vec::new())));
     };
     Ok(Some((child_ctx, routed_keys)))
 }
 
 /// Rewrites a single-sided top-K `HashJoinExec` branch into a `lazy_sort`-probe `HashJoinExec`
 /// when `RankJoinExec` is declined (e.g. when the unscored build side is selective
-/// `< rank_join_unscored_selectivity_threshold`, or for `OrderByFeature::VectorDistance` when
+/// `< rank_join_unscored_selectivity_threshold` / `vector_rank_join_unscored_selectivity_threshold`,
+/// or for `OrderByFeature::VectorDistance` when
 /// `estimated_rows < rank_join_min_rows`, `k > MAX_RANK_JOIN_K`, or `enable_rank_join = false`).
 ///
 /// Places the sorted branch on the probe (right) side of `HashJoinExec`
@@ -2179,28 +2258,14 @@ fn advance_probe_join_context(
 /// `LazySortConfig` (`LazyParallelMode::WorkerPool`, supporting `OrderByFeature::VectorDistance`,
 /// `OrderByFeature::Score`, or `OrderByFeature::Field` plus any secondary tie-breakers).
 ///
-/// For `OrderByFeature::Score` and `OrderByFeature::Field`, this rewrite requires the build
-/// side's estimated row count and byte size to fit within
-/// `paradedb.hash_join_inlist_pushdown_max_distinct_values` (`20,000`) and
-/// `paradedb.hash_join_inlist_pushdown_max_size`, and the probe leaf to support indexed `InList`
-/// pushdown on the join keys; above that size, standard `DocId`-order `HashJoinExec`
-/// (`HashTableLookupExpr` fast-field `PreFilter`) + post-join `SortExec(TopK)` is faster.
-///
-/// `OrderByFeature::VectorDistance` has no non-`lazy_sort` scan fallback yet
-/// (<https://github.com/paradedb/paradedb/issues/7496>): when `RankJoinExec` is otherwise eligible
-/// (`VectorProbePolicy::RequireInListFit`), this rewrite only succeeds if the build side fits
-/// `paradedb.lazy_sort_inlist_pushdown_max_distinct_values` (`131,072`) and
-/// `paradedb.hash_join_inlist_pushdown_max_size` with an indexed join key (keeping `RankJoinExec`
-/// otherwise); when `RankJoinExec` was already declined (`VectorProbePolicy::AllowUnpushedFallback`),
-/// it configures the `lazy_sort` vector probe unconditionally.
-///
-/// TODO(<https://github.com/paradedb/paradedb/issues/7496>): Once cluster-ordered
-/// `pdb.vector_score` scans with Top-K dynamic filter pushdown exist, remove
-/// [`VectorProbePolicy`] / [`NonVectorProbeEligibility`] so unpushable `< 0.08` vector joins fall
-/// through to `HashJoinExec` + `SortExec(TopK)` just like `Score` and `Field` joins (and with
-/// Tantivy's `VectorFilterStrategy` (`#7469` / `#7431`), implementing `Weight::uses_fast_fields()`
-/// and `Weight::scorer_for_candidates_unpositioned` for `HashTableLookupExpr` can also post-filter
-/// candidates lazily when `RankJoinExec` is ineligible).
+/// Single-column equi-join keys on supported probe leaf columns push down into Tantivy at any
+/// build cardinality when `paradedb.hash_join_filter_pushdown` allows `TermPredicateQuery`
+/// (`auto` or `hash`: `TermSetQuery` for convertible `InListExpr`, `TermPredicateQuery` for
+/// `HashTableLookupExpr` and fallback `InListExpr`). Unpushable joins (such as composite join keys or residual
+/// `JoinFilter`s) fall through to `HashJoinExec` + `SortExec(TopK)` on `Score`/`Field` joins, keep
+/// `RankJoinExec` on vector joins when `RankJoinExec` was otherwise eligible
+/// ([`ProbePushdownState::RequireAll`]), and fall back to selectivity-scaled `lazy_sort` windows
+/// when `RankJoinExec` was already declined ([`ProbePushdownState::LostForVectorFallback`]).
 fn try_rewrite_lazy_sort_probe_join(
     node: &Arc<dyn ExecutionPlan>,
     required_ordering: &LexOrdering,
@@ -2235,10 +2300,10 @@ fn try_rewrite_lazy_sort_probe_join(
         let mut child_ctx = ctx;
         let mapped_keys = map_key_sets_through_passthrough(node, probe_key_sets);
         if mapped_keys.is_none() {
-            child_ctx.non_vector_eligibility = NonVectorProbeEligibility::Disallowed;
-            if child_ctx.vector_policy == VectorProbePolicy::RequireInListFit {
+            if child_ctx.pushdown_state == ProbePushdownState::RequireAll {
                 return Ok(None);
             }
+            child_ctx.pushdown_state = ProbePushdownState::LostForVectorFallback;
         }
         let child_key_sets = mapped_keys.as_deref().unwrap_or(&[]);
         let Some(new_child) = try_rewrite_lazy_sort_probe_join(
@@ -2253,7 +2318,7 @@ fn try_rewrite_lazy_sort_probe_join(
             return Ok(None);
         };
         if let Some(decode) = node.downcast_ref::<TantivyDecodeExec>() {
-            collect_decode_tiebreaker_fields(decode, required_ordering, eager_fields);
+            collect_decode_sort_fields(decode, required_ordering, eager_fields);
         }
         if node.is::<CoalescePartitionsExec>()
             && new_child.output_partitioning().partition_count() == 1
@@ -2268,11 +2333,17 @@ fn try_rewrite_lazy_sort_probe_join(
         if required_ordering.len() > crate::index::reader::index::MAX_TOPK_FEATURES {
             return Ok(None);
         }
+        // Unlike `RankJoinExec`, the leaf sorts a string / bytes primary key natively, so fall back
+        // to any key sortable at position `0`.
         let Some(primary_ob) =
             resolve_scan_order_by(scan, &required_ordering[0], FieldSortPolicy::Allowed)
+                .or_else(|| resolve_scan_sort_key_order_by(scan, &required_ordering[0], 0))
         else {
             return Ok(None);
         };
+        let pushdown_ready = ctx.level == BranchLevel::ChildBranch
+            && !probe_key_sets.is_empty()
+            && leaf_supports_probe_pushdown(scan, probe_key_sets);
         let selectivity = if primary_ob.is_vector_distance() {
             if scan.vector_order_by().is_none()
                 || !matches!(
@@ -2282,33 +2353,22 @@ fn try_rewrite_lazy_sort_probe_join(
             {
                 return Ok(None);
             }
-            if ctx.vector_policy == VectorProbePolicy::RequireInListFit
-                && (ctx.level != BranchLevel::ChildBranch
-                    || probe_key_sets.is_empty()
-                    || !leaf_supports_key_sets(scan, probe_key_sets))
-            {
+            if ctx.pushdown_state == ProbePushdownState::RequireAll && !pushdown_ready {
                 return Ok(None);
             }
             scan.estimated_tagged_selectivity()
                 .unwrap_or(TopKSelectivity::ALL)
         } else {
-            if ctx.non_vector_eligibility != NonVectorProbeEligibility::Eligible
-                || ctx.level != BranchLevel::ChildBranch
+            if ctx.pushdown_state == ProbePushdownState::LostForVectorFallback
+                || !pushdown_ready
                 || scan.planner_estimated_rows() < ctx.min_rows as u64
                 || !matches!(scan.scan_mode(), ScanMode::Standard { .. })
-                || probe_key_sets.is_empty()
-                || !leaf_supports_key_sets(scan, probe_key_sets)
             {
                 return Ok(None);
             }
-            let Some(_stats) = SubtreeScoreStats::from_leaf_queries(
-                primary_ob.is_score(),
-                scan.resolved_query(),
-                &[],
-                scan.planner_estimated_rows(),
-            ) else {
+            if primary_ob.is_score() && scan.resolved_query().is_constant_score() {
                 return Ok(None);
-            };
+            }
             TopKSelectivity::ALL
         };
         let Some(order_bys) = resolve_leaf_order_bys(scan, primary_ob, required_ordering) else {
@@ -2474,7 +2534,9 @@ fn resolve_scan_order_by(
     } else if field_sort_policy == FieldSortPolicy::Allowed
         && scan.is_sortable_fast_field(col.index())
     {
-        // TODO: Support `is_raw_sortable()` string and bytes fast fields as the primary sort key:
+        // TODO: Support `is_raw_sortable()` string and bytes fast fields as the primary sort key
+        // in `RankJoinExec` (`try_rewrite_lazy_sort_probe_join` already does, via
+        // `resolve_scan_sort_key_order_by`):
         // <https://github.com/paradedb/paradedb/issues/7244>.
         OrderByFeature::Field {
             name: FieldName::from(field_name.clone()),
@@ -2500,12 +2562,12 @@ fn resolve_leaf_order_bys(
     let mut order_bys = Vec::with_capacity(required_ordering.len());
     order_bys.push(primary_ob);
     for (idx, sort_expr) in required_ordering.iter().enumerate().skip(1) {
-        order_bys.push(resolve_scan_tiebreaker_order_by(scan, sort_expr, idx)?);
+        order_bys.push(resolve_scan_sort_key_order_by(scan, sort_expr, idx)?);
     }
     Some(order_bys)
 }
 
-fn resolve_scan_tiebreaker_order_by(
+fn resolve_scan_sort_key_order_by(
     scan: &PgSearchScanPlan,
     required_sort: &PhysicalSortExpr,
     position: usize,
@@ -2518,7 +2580,7 @@ fn resolve_scan_tiebreaker_order_by(
             return None;
         }
         OrderByFeature::Score { rti: 0 }
-    } else if scan.is_sortable_tiebreaker_field(col.index(), position) {
+    } else if scan.is_sortable_at_position(col.index(), position) {
         OrderByFeature::Field {
             name: FieldName::from(field_name.clone()),
             rti: 0,
@@ -2569,7 +2631,7 @@ fn unproject_column(
 /// Maps `ordering` across a pass-through single-child operator (`ProjectionExec`,
 /// `FilterExec`, `VisibilityFilterExec`, `TantivyDecodeExec`, `TantivyFetchExec`,
 /// `CoalescePartitionsExec`).
-fn map_ordering_through_passthrough(
+pub(crate) fn map_ordering_through_passthrough(
     node: &Arc<dyn ExecutionPlan>,
     ordering: &LexOrdering,
 ) -> Result<Option<LexOrdering>> {
@@ -2602,18 +2664,9 @@ fn map_ordering_through_passthrough(
     if node.is::<TantivyDecodeExec>() || node.is::<TantivyFetchExec>() {
         let out_schema = node.schema();
         let in_schema = node.children()[0].schema();
-        let valid = ordering.iter().enumerate().all(|(idx, sort_expr)| {
+        let valid = ordering.iter().all(|sort_expr| {
             collect_columns(&sort_expr.expr).iter().all(|col| {
-                let in_bounds = col.index() < out_schema.fields().len()
-                    && col.index() < in_schema.fields().len();
-                // Primary score expression (`idx == 0`) cannot reference a deferred
-                // column whose DataType changes across `TantivyDecodeExec`. Secondary
-                // tiebreakers (`idx > 0`) may reference deferred columns, which will
-                // be converted to eager delivery if the join rewrite succeeds.
-                in_bounds
-                    && (idx > 0
-                        || out_schema.field(col.index()).data_type()
-                            == in_schema.field(col.index()).data_type())
+                col.index() < out_schema.fields().len() && col.index() < in_schema.fields().len()
             })
         });
         return Ok(valid.then(|| ordering.clone()));
@@ -2719,30 +2772,6 @@ fn unwrap_float_cast(expr: &Arc<dyn PhysicalExpr>) -> Option<(&Arc<dyn PhysicalE
     None
 }
 
-/// Checks whether `expr` (over `join_schema`) is guaranteed to evaluate to a non-negative
-/// number (`>= 0`), as required for monotonic multiplication `a * b`.
-fn is_expr_non_negative(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    if let Some(col) = expr.downcast_ref::<Column>() {
-        // BM25 scores (`pdb.score(...)`) are always >= 0.
-        return ScoreColumn::is_score_column(col.name());
-    }
-    if let Some((inner, _)) = unwrap_float_cast(expr) {
-        return is_expr_non_negative(inner);
-    }
-    if let Some(c) = eval_constant_expr(expr) {
-        return c >= 0.0;
-    }
-    if let Some(bin) = expr.downcast_ref::<BinaryExpr>() {
-        return match bin.op() {
-            Operator::Plus | Operator::Multiply => {
-                is_expr_non_negative(bin.left()) && is_expr_non_negative(bin.right())
-            }
-            _ => false,
-        };
-    }
-    false
-}
-
 /// Shifts column indices in a `RightOnly` expression down by `left_len` so the resulting
 /// `PhysicalExpr` is valid against `right_schema`.
 fn shift_right_expr(
@@ -2760,6 +2789,52 @@ fn zero_sort_expr(options: SortOptions) -> PhysicalSortExpr {
         expr: Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
         options,
     }
+}
+
+/// Flattens an `Operator::Plus` chain into its constituent operands, propagating a widening
+/// `CAST(... AS Float64)` down into child operands when it wraps a `+` so regrouped terms keep
+/// uniform Arrow types.
+fn flatten_plus_chain(
+    expr: &Arc<dyn PhysicalExpr>,
+    target_cast: Option<&DataType>,
+    out: &mut Vec<Arc<dyn PhysicalExpr>>,
+) {
+    if let Some((inner, cast_type)) = unwrap_float_cast(expr)
+        && matches!(cast_type, DataType::Float64)
+        && inner
+            .downcast_ref::<BinaryExpr>()
+            .is_some_and(|b| *b.op() == Operator::Plus)
+    {
+        flatten_plus_chain(inner, Some(&DataType::Float64), out);
+        return;
+    }
+
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>()
+        && *bin.op() == Operator::Plus
+    {
+        flatten_plus_chain(bin.left(), target_cast, out);
+        flatten_plus_chain(bin.right(), target_cast, out);
+        return;
+    }
+
+    let term = match target_cast {
+        Some(dt)
+            if !expr
+                .downcast_ref::<CastExpr>()
+                .is_some_and(|c| c.cast_type() == dt) =>
+        {
+            Arc::new(CastExpr::new(Arc::clone(expr), dt.clone(), None)) as Arc<dyn PhysicalExpr>
+        }
+        _ => Arc::clone(expr),
+    };
+    out.push(term);
+}
+
+fn fold_plus(terms: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn PhysicalExpr> {
+    terms
+        .into_iter()
+        .reduce(|acc, term| Arc::new(BinaryExpr::new(acc, Operator::Plus, term)))
+        .expect("fold_plus requires at least one term")
 }
 
 /// Analyzes `sort_expr` over `join_schema` and decomposes it into
@@ -2811,10 +2886,72 @@ fn analyze_join_score_expr(
             Some(combiner)
         }
 
+        /// Attempts to regroup a `+` chain whose terms span both join inputs in a different order
+        /// than the join tree (for example, `((score(u) + score(p)) + score(o))` over
+        /// `(p INNER o) INNER u` regroups to `left = score(p) + score(o)`, `right = score(u)`).
+        ///
+        /// Non-negativity of individual terms is enforced when single terms are validated by
+        /// `self.analyze` and when multi-term groups are decomposed recursively on child joins.
+        fn analyze_regrouped_sum(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Option<ScoreCombiner> {
+            let mut terms = Vec::new();
+            flatten_plus_chain(expr, None, &mut terms);
+            if terms.len() < 3 {
+                return None;
+            }
+
+            let mut const_sum = 0.0;
+            let mut left_terms = Vec::new();
+            let mut right_terms = Vec::new();
+            for term in terms {
+                match classify_expr_side(&term, self.left_len) {
+                    ExprSide::Constant => {
+                        let c = eval_constant_expr(&term)?;
+                        if c < 0.0 {
+                            return None;
+                        }
+                        const_sum += c;
+                    }
+                    ExprSide::LeftOnly => left_terms.push(term),
+                    ExprSide::RightOnly => right_terms.push(term),
+                    ExprSide::Both => return None,
+                }
+            }
+
+            if !const_sum.is_finite()
+                || left_terms.is_empty()
+                || right_terms.is_empty()
+                || (left_terms.len() < 2 && right_terms.len() < 2)
+            {
+                return None;
+            }
+
+            let left_comb = if left_terms.len() == 1 {
+                self.analyze(&left_terms[0])?
+            } else {
+                self.record_leaf(ExprSide::LeftOnly, &fold_plus(left_terms))?
+            };
+            let right_comb = if right_terms.len() == 1 {
+                self.analyze(&right_terms[0])?
+            } else {
+                self.record_leaf(ExprSide::RightOnly, &fold_plus(right_terms))?
+            };
+
+            let mut comb = ScoreCombiner::Add(Box::new(left_comb), Box::new(right_comb));
+            if const_sum > 0.0 {
+                comb = ScoreCombiner::Add(
+                    Box::new(comb),
+                    Box::new(ScoreCombiner::Constant(const_sum)),
+                );
+            }
+            Some(comb)
+        }
+
         fn analyze(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Option<ScoreCombiner> {
             let side = classify_expr_side(expr, self.left_len);
             if side == ExprSide::Constant {
-                return eval_constant_expr(expr).map(ScoreCombiner::Constant);
+                return eval_constant_expr(expr)
+                    .filter(|&c| c >= 0.0)
+                    .map(ScoreCombiner::Constant);
             }
 
             // Unwrap numeric casts (`CAST(score AS FLOAT8)` / `FLOAT4`) so leaf columns
@@ -2846,43 +2983,48 @@ fn analyze_join_score_expr(
                     return self.record_leaf(l_side, expr);
                 }
 
-                return match bin.op() {
-                    Operator::Plus => {
-                        let l = self.analyze(bin.left())?;
-                        let r = self.analyze(bin.right())?;
-                        Some(ScoreCombiner::Add(Box::new(l), Box::new(r)))
-                    }
+                let saved_left = self.left_sort.clone();
+                let saved_right = self.right_sort.clone();
+                let direct = match bin.op() {
+                    Operator::Plus => self.analyze(bin.left()).and_then(|l| {
+                        self.analyze(bin.right())
+                            .map(|r| ScoreCombiner::Add(Box::new(l), Box::new(r)))
+                    }),
                     Operator::Multiply => {
+                        // Constant boost factor `c * expr` or `expr * c` with `c > 0`.
                         if let Some(c) = eval_constant_expr(bin.left()) {
-                            if c <= 0.0 {
-                                return None;
-                            }
-                            let r = self.analyze(bin.right())?;
-                            return Some(ScoreCombiner::Mul(
-                                Box::new(ScoreCombiner::Constant(c)),
-                                Box::new(r),
-                            ));
+                            (c > 0.0).then_some(c).and_then(|c| {
+                                self.analyze(bin.right()).map(|r| {
+                                    ScoreCombiner::Mul(
+                                        Box::new(ScoreCombiner::Constant(c)),
+                                        Box::new(r),
+                                    )
+                                })
+                            })
+                        } else if let Some(c) = eval_constant_expr(bin.right()) {
+                            (c > 0.0).then_some(c).and_then(|c| {
+                                self.analyze(bin.left()).map(|l| {
+                                    ScoreCombiner::Mul(
+                                        Box::new(l),
+                                        Box::new(ScoreCombiner::Constant(c)),
+                                    )
+                                })
+                            })
+                        } else {
+                            None
                         }
-                        if let Some(c) = eval_constant_expr(bin.right()) {
-                            if c <= 0.0 {
-                                return None;
-                            }
-                            let l = self.analyze(bin.left())?;
-                            return Some(ScoreCombiner::Mul(
-                                Box::new(l),
-                                Box::new(ScoreCombiner::Constant(c)),
-                            ));
-                        }
-                        // Non-constant multiplication `a * b` is monotonic when both operands are >= 0.
-                        if is_expr_non_negative(bin.left()) && is_expr_non_negative(bin.right()) {
-                            let l = self.analyze(bin.left())?;
-                            let r = self.analyze(bin.right())?;
-                            return Some(ScoreCombiner::Mul(Box::new(l), Box::new(r)));
-                        }
-                        None
                     }
                     _ => None,
                 };
+                if direct.is_some() {
+                    return direct;
+                }
+                if *bin.op() == Operator::Plus {
+                    self.left_sort = saved_left;
+                    self.right_sort = saved_right;
+                    return self.analyze_regrouped_sum(expr);
+                }
+                return None;
             }
 
             None

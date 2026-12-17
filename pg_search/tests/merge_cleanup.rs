@@ -30,6 +30,16 @@ const SWEEP_PRESSURE_SEGMENT_COUNT: i32 = SWEEP_MERGE_THRESHOLD + 1;
 const IMMUTABLE_SEGMENT_ROWS: i32 = 250;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+// PostgreSQL 19 renamed the `BufferPin` wait event and split `BufferContent` by lock mode.
+#[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17", feature = "pg18"))]
+const CLEANUP_LOCK_WAIT: &str = "BufferPin";
+#[cfg(not(any(feature = "pg15", feature = "pg16", feature = "pg17", feature = "pg18")))]
+const CLEANUP_LOCK_WAIT: &str = "BufferCleanup";
+#[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17", feature = "pg18"))]
+const EXCLUSIVE_LOCK_WAIT: &str = "BufferContent";
+#[cfg(not(any(feature = "pg15", feature = "pg16", feature = "pg17", feature = "pg18")))]
+const EXCLUSIVE_LOCK_WAIT: &str = "BufferExclusive";
+
 fn connect() -> Client {
     let mut client = if let Ok(url) = std::env::var("PG_SEARCH_TEST_DATABASE_URL") {
         Client::connect(&url, NoTls).unwrap()
@@ -140,7 +150,7 @@ impl Fixture {
             ).unwrap().get(0)
         });
         controller
-            .batch_execute("CREATE EXTENSION IF NOT EXISTS pg_search CASCADE")
+            .batch_execute("CREATE EXTENSION IF NOT EXISTS pg_search")
             .unwrap();
         let index = format!("{table}_idx");
         let options = if mutable {
@@ -373,7 +383,7 @@ fn merger_error_and_termination_release_vacuum_barriers() {
         );
         fixture.stage(&holder);
         let vacuum = fixture.actor("vacuum", format!("VACUUM {table}"));
-        fixture.waiting(&vacuum, "BufferPin");
+        fixture.waiting(&vacuum, CLEANUP_LOCK_WAIT);
         if terminate {
             fixture.cancel(&holder, true);
         } else {
@@ -401,7 +411,7 @@ fn merger_admission_and_vacuum_waits_remain_interruptible() {
     );
     fixture.stage(&holder);
     let vacuum = fixture.actor("vacuum", format!("VACUUM {}", fixture.table));
-    fixture.waiting(&vacuum, "BufferPin");
+    fixture.waiting(&vacuum, CLEANUP_LOCK_WAIT);
     let newcomer = fixture.actor(
         "merge",
         format!(
@@ -415,7 +425,7 @@ fn merger_admission_and_vacuum_waits_remain_interruptible() {
     fixture.cancel(&vacuum, false);
     assert_vacuum_error(vacuum);
     let timed = fixture.actor_with_timeout("vacuum", format!("VACUUM {}", fixture.table), "500ms");
-    fixture.waiting(&timed, "BufferPin");
+    fixture.waiting(&timed, CLEANUP_LOCK_WAIT);
     assert_vacuum_error(timed);
     fixture.release(&holder);
     assert_eq!(holder.finish().1.unwrap()[0].get::<_, i32>(0), 0);
@@ -536,7 +546,7 @@ fn vacuum_exclusion_handoff_and_reader_barrier_are_preserved() {
             fixture.index
         ),
     );
-    fixture.waiting(&merger, "BufferContent");
+    fixture.waiting(&merger, EXCLUSIVE_LOCK_WAIT);
     fixture.release(&vacuum);
     fixture.stage(&merger);
     fixture.waiting(&vacuum, "page");
@@ -574,7 +584,7 @@ fn cancelled_foreground_merge_does_not_keep_inputs_reserved() {
     let inserter_pid = inserter.pid;
     assert!(
         fixture.value::<i64>(&format!(
-            "SELECT count(*) FROM paradedb.merge_info('{}') WHERE pid={inserter_pid}",
+            "SELECT count(*) FROM pdb.merge_info('{}') WHERE pid={inserter_pid}",
             fixture.index
         )) > 0
     );
@@ -620,7 +630,7 @@ fn foreground_merging_does_not_queue_behind_waiting_vacuum() {
         );
         fixture.stage(&inserter);
         let vacuum = fixture.actor("vacuum", format!("VACUUM {table}"));
-        fixture.waiting(&vacuum, "BufferPin");
+        fixture.waiting(&vacuum, CLEANUP_LOCK_WAIT);
         if cancel {
             fixture.cancel(&inserter, false);
             assert_error(inserter.finish().1, "57014");
@@ -759,7 +769,7 @@ fn late_reader_does_not_cancel_autovacuum_waiting_for_merger() {
             .is_some_and(|row| {
                 matches!(
                     row.get::<_, Option<String>>(0).as_deref(),
-                    Some("BufferPin" | "page")
+                    Some(CLEANUP_LOCK_WAIT | "page")
                 )
             })
     });
@@ -897,9 +907,16 @@ fn periodic_sweep_cancellation_releases_vacuum_barriers() {
             .batch_execute(&format!("VACUUM {table}"))
             .unwrap();
         fixture.assert_rows(50);
+        // Wake the launcher on one pass only. The other pass waits for its 30-second check.
+        if terminate {
+            fixture
+                .controller
+                .simple_query("SELECT pg_reload_conf()")
+                .unwrap();
+        }
         let deadline = Instant::now() + Duration::from_secs(45);
         while !fixture.value::<bool>(&format!(
-            "SELECT NOT EXISTS(SELECT FROM paradedb.index_info('{}') WHERE visible AND mutable)",
+            "SELECT NOT EXISTS(SELECT FROM pdb.index_info('{}') WHERE visible AND mutable)",
             fixture.index
         )) {
             assert!(
@@ -937,8 +954,10 @@ fn periodic_sweep_waits_for_unchanged_document_counts() {
     wait_until("first sweep observation", || {
         fixture.value::<bool>("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE backend_type='pg_search mutable sweep' AND datname=current_database() AND state='idle' AND wait_event_type='Extension')")
     });
-    let segment: String = fixture.value("SELECT segno FROM paradedb.index_info('sweep_growing_idx') WHERE visible AND mutable AND num_docs=1");
-    assert!(fixture.value::<bool>("SELECT EXISTS(SELECT FROM paradedb.index_info('sweep_unchanged_idx') WHERE visible AND mutable)"));
+    let segment: String = fixture.value("SELECT segno FROM pdb.index_info('sweep_growing_idx') WHERE visible AND mutable AND num_docs=1");
+    assert!(fixture.value::<bool>(
+        "SELECT EXISTS(SELECT FROM pdb.index_info('sweep_unchanged_idx') WHERE visible AND mutable)"
+    ));
     fixture
         .controller
         .batch_execute("INSERT INTO sweep_growing VALUES(2,'alpha beta')")
@@ -946,14 +965,14 @@ fn periodic_sweep_waits_for_unchanged_document_counts() {
     wait_until(
         "unchanged segment flushing on the second observation",
         || {
-            fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM paradedb.index_info('sweep_unchanged_idx') WHERE visible AND mutable)")
+            fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM pdb.index_info('sweep_unchanged_idx') WHERE visible AND mutable)")
         },
     );
-    assert_eq!(fixture.value::<String>("SELECT segno FROM paradedb.index_info('sweep_growing_idx') WHERE visible AND mutable AND num_docs=2"), segment);
+    assert_eq!(fixture.value::<String>("SELECT segno FROM pdb.index_info('sweep_growing_idx') WHERE visible AND mutable AND num_docs=2"), segment);
     wait_until(
         "growing segment flushing after its count stabilizes",
         || {
-            fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM paradedb.index_info('sweep_growing_idx') WHERE visible AND mutable)")
+            fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM pdb.index_info('sweep_growing_idx') WHERE visible AND mutable)")
         },
     );
     fixture.assert_rows(2);
@@ -1034,7 +1053,7 @@ fn periodic_sweep_retries_background_merges_without_new_writes() {
         .unwrap();
     assert_eq!(
         fixture.value::<i64>(
-            "SELECT count(*) FROM paradedb.index_info('sweep_immutable_idx') WHERE visible"
+            "SELECT count(*) FROM pdb.index_info('sweep_immutable_idx') WHERE visible"
         ),
         i64::from(SWEEP_PRESSURE_SEGMENT_COUNT)
     );
@@ -1043,19 +1062,19 @@ fn periodic_sweep_retries_background_merges_without_new_writes() {
         "sweep retrying immutable merges without another write",
         || {
             fixture.value::<i64>(
-                "SELECT count(*) FROM paradedb.index_info('sweep_immutable_idx') WHERE visible",
+                "SELECT count(*) FROM pdb.index_info('sweep_immutable_idx') WHERE visible",
             ) < i64::from(SWEEP_PRESSURE_SEGMENT_COUNT)
         },
     );
     assert_eq!(
         disabled.value::<i64>(
-            "SELECT count(*) FROM paradedb.index_info('sweep_disabled_idx') WHERE visible"
+            "SELECT count(*) FROM pdb.index_info('sweep_disabled_idx') WHERE visible"
         ),
         i64::from(SWEEP_PRESSURE_SEGMENT_COUNT)
     );
     assert_eq!(
         at_threshold.value::<i64>(
-            "SELECT count(*) FROM paradedb.index_info('sweep_at_threshold_idx') WHERE visible"
+            "SELECT count(*) FROM pdb.index_info('sweep_at_threshold_idx') WHERE visible"
         ),
         i64::from(SWEEP_MERGE_THRESHOLD)
     );
@@ -1134,11 +1153,11 @@ fn periodic_sweep_retries_after_a_busy_background_merger() {
     ).unwrap();
     fixture.start_sweep();
     wait_until("sweep passing the busy background merger", || {
-        fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM paradedb.index_info('sweep_busy_worker_control_idx') WHERE visible AND mutable)")
+        fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM pdb.index_info('sweep_busy_worker_control_idx') WHERE visible AND mutable)")
     });
     assert_eq!(
         fixture.value::<i64>(
-            "SELECT count(*) FROM paradedb.index_info('sweep_busy_worker_idx') WHERE visible"
+            "SELECT count(*) FROM pdb.index_info('sweep_busy_worker_idx') WHERE visible"
         ),
         i64::from(total_segments)
     );
@@ -1148,7 +1167,7 @@ fn periodic_sweep_retries_after_a_busy_background_merger() {
         .unwrap();
     wait_until("another background merge after writes have stopped", || {
         fixture.value::<i64>(
-            "SELECT count(*) FROM paradedb.index_info('sweep_busy_worker_idx') WHERE visible",
+            "SELECT count(*) FROM pdb.index_info('sweep_busy_worker_idx') WHERE visible",
         ) < i64::from(ADDITIONAL_SEGMENTS + 1)
     });
     fixture.assert_rows(i64::from(
@@ -1173,7 +1192,7 @@ fn periodic_sweep_skips_immutable_indexes_with_a_busy_merge_lock() {
     let mut fixture = Fixture::new("sweep_idle_merge", false);
     fixture.segments_with_batches(IMMUTABLE_SEGMENT_ROWS, SWEEP_PRESSURE_SEGMENT_COUNT);
     assert!(fixture.value::<bool>(&format!(
-        "SELECT NOT EXISTS(SELECT FROM paradedb.index_info('{}') WHERE visible AND mutable)",
+        "SELECT NOT EXISTS(SELECT FROM pdb.index_info('{}') WHERE visible AND mutable)",
         fixture.index
     )));
     fixture
@@ -1200,7 +1219,7 @@ fn periodic_sweep_skips_immutable_indexes_with_a_busy_merge_lock() {
         .simple_query("SELECT pg_reload_conf()")
         .unwrap();
     wait_until("sweep passing an idle index with a busy merge lock", || {
-        fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM paradedb.index_info('sweep_after_idle_idx') WHERE visible AND mutable)")
+        fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM pdb.index_info('sweep_after_idle_idx') WHERE visible AND mutable)")
     });
     fixture.release(&holder);
     holder.finish().1.unwrap();
@@ -1247,7 +1266,7 @@ fn periodic_sweep_skips_exclusive_vacuum_admission() {
              WHERE a.backend_type='pg_search mutable sweep' AND l.locktype='page'
                AND l.relation='sweep_busy_admission_idx'::regclass AND NOT l.granted)"
         ));
-        fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM paradedb.index_info('sweep_free_admission_idx') WHERE visible AND mutable)")
+        fixture.value::<bool>("SELECT NOT EXISTS(SELECT FROM pdb.index_info('sweep_free_admission_idx') WHERE visible AND mutable)")
     });
     fixture.release(&holder);
     holder.finish().1.unwrap();

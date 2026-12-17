@@ -23,7 +23,7 @@ use tests::fixtures::*;
 #[rstest]
 fn expression_paradedb_func(mut conn: PgConnection) {
     r#"
-    CALL paradedb.create_paradedb_test_table(table_name => 'index_config', schema_name => 'paradedb');
+    CALL pdb.create_paradedb_test_table(table_name => 'index_config', schema_name => 'paradedb');
 
     CREATE INDEX index_config_index ON paradedb.index_config
         USING paradedb (id, (lower(description)::pdb.simple));
@@ -32,9 +32,8 @@ fn expression_paradedb_func(mut conn: PgConnection) {
     "#
     .execute(&mut conn);
 
-    let (count,) =
-        "SELECT count(*) FROM paradedb.index_config WHERE index_config @@@ paradedb.term('description', 'test')"
-            .fetch_one::<(i64,)>(&mut conn);
+    let (count,) = "SELECT count(*) FROM paradedb.index_config WHERE description === 'test'"
+        .fetch_one::<(i64,)>(&mut conn);
     assert_eq!(count, 1);
 
     let (count,) = "SELECT count(*) FROM paradedb.index_config WHERE lower(description) ||| 'test'"
@@ -45,7 +44,7 @@ fn expression_paradedb_func(mut conn: PgConnection) {
 #[rstest]
 fn expression_paradedb_op(mut conn: PgConnection) {
     r#"
-    CALL paradedb.create_paradedb_test_table(table_name => 'index_config', schema_name => 'paradedb');
+    CALL pdb.create_paradedb_test_table(table_name => 'index_config', schema_name => 'paradedb');
 
     CREATE INDEX index_config_index ON paradedb.index_config
         USING paradedb (id, ((description || ' with cats')::pdb.simple));

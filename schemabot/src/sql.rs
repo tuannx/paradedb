@@ -19,6 +19,7 @@ use pg_query::{Node, NodeEnum};
 use serde_json::Value;
 
 pub struct ParsedStatement {
+    install_only: bool,
     pub node: Node,
     pub source: String,
     pub comparison: String,
@@ -58,7 +59,16 @@ fn remove_offsets(value: &mut Value) {
         Value::Object(fields) => {
             fields.retain(|name, value| {
                 !(value.is_number()
-                    && (name == "location" || name.ends_with("_location") || name == "stmt_len"))
+                    && (name == "location"
+                        || name.ends_with("_location")
+                        || matches!(
+                            name.as_str(),
+                            "stmt_len"
+                                | "list_start"
+                                | "list_end"
+                                | "rexpr_list_start"
+                                | "rexpr_list_end"
+                        )))
             });
             fields.values_mut().for_each(remove_offsets);
         }
@@ -73,7 +83,9 @@ pub fn parse(input: &str) -> Result<Vec<ParsedStatement>, String> {
         Some((guard, sql)) if guard.starts_with("\\echo Use ") && guard.ends_with("\\quit") => sql,
         _ => input,
     };
-    let result = pg_query::parse(input).map_err(|error| format!("SQL parse error: {error}"))?;
+    let result = pg_query::parse(input, pg_query::ParserOptions::default())
+        .map_err(|error| format!("SQL parse error: {error}"))?;
+    let mut previous_end = 0;
     result
         .protobuf
         .stmts
@@ -87,21 +99,33 @@ pub fn parse(input: &str) -> Result<Vec<ParsedStatement>, String> {
             let slice = &input[start..end];
             let tokens =
                 pg_query::scan(slice).map_err(|error| format!("SQL scan error: {error}"))?;
-            let start = start
-                + tokens
-                    .tokens
-                    .iter()
-                    .find(|token| {
-                        !matches!(
-                            token.token(),
-                            pg_query::protobuf::Token::SqlComment
-                                | pg_query::protobuf::Token::CComment
-                        )
-                    })
-                    .ok_or("empty SQL statement")?
-                    .start as usize;
+            let statement_offset = tokens
+                .tokens
+                .iter()
+                .find(|token| {
+                    !matches!(
+                        token.token(),
+                        pg_query::protobuf::Token::SqlComment | pg_query::protobuf::Token::CComment
+                    )
+                })
+                .ok_or("empty SQL statement")?
+                .start as usize;
+            let start = start + statement_offset;
+            let install_only = input[previous_end..start]
+                .trim_end()
+                .lines()
+                .next_back()
+                .map(str::trim)
+                == Some("-- schemabot: install-only");
+            previous_end = end;
             let node = *statement.stmt.ok_or("empty parser statement")?;
+            if install_only && !matches!(node.node, Some(NodeEnum::DoStmt(_))) {
+                return Err(
+                    "-- schemabot: install-only must immediately precede a DO block".into(),
+                );
+            }
             Ok(ParsedStatement {
+                install_only,
                 comparison: comparison(&node),
                 node,
                 source: input[start..end].trim().trim_end_matches(';').to_owned(),
@@ -112,12 +136,21 @@ pub fn parse(input: &str) -> Result<Vec<ParsedStatement>, String> {
 
 pub fn read(path: &str) -> Result<Vec<ParsedStatement>, String> {
     let content = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    parse(&content).map_err(|error| format!("{path}: {error}"))
+    let mut statements = parse(&content).map_err(|error| format!("{path}: {error}"))?;
+    statements.retain(|statement| !statement.install_only);
+    Ok(statements)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_array_and_in_list_offsets() {
+        let before = parse("CREATE VIEW v AS SELECT ARRAY[NULL], 1 IN (1, 2);").unwrap();
+        let after = parse("CREATE VIEW v AS SELECT ARRAY [ NULL ], 1 IN ( 1, 2 );").unwrap();
+        assert_eq!(before[0].comparison, after[0].comparison);
+    }
 
     #[test]
     fn ignores_formatting_comments_and_type_aliases() {

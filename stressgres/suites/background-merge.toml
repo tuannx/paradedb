@@ -5,7 +5,7 @@ name = "Primary"
 [server.setup]
 sql = """
 DROP TABLE IF EXISTS test CASCADE;
-CREATE EXTENSION IF NOT EXISTS pg_search CASCADE;
+CREATE EXTENSION IF NOT EXISTS pg_search;
 
 CREATE TABLE test (
     id SERIAL8 NOT NULL PRIMARY KEY,
@@ -74,7 +74,7 @@ refresh_ms = 100
 title = "Watch Segment Count"
 
 sql = """
-SELECT segno, num_docs, num_deleted, pg_size_pretty(byte_size) FROM paradedb.index_info('idxtest') ORDER BY num_docs DESC;
+SELECT segno, num_docs, num_deleted, pg_size_pretty(byte_size) FROM pdb.index_info('idxtest') ORDER BY num_docs DESC;
 """
 
 [[jobs]]
@@ -87,7 +87,7 @@ SELECT
     pg_relation_size('idxtest') / current_setting('block_size')::int AS block_count,
     (
       SELECT COUNT(*)::bigint
-      FROM paradedb.index_info('idxtest')
+      FROM pdb.index_info('idxtest')
     ) AS segment_count
 """
 

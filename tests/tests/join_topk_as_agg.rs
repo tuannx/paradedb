@@ -160,10 +160,10 @@ where
         + Send
         + Unpin,
 {
-    "SET paradedb.joinscan_force_topk_as_agg = off".execute(conn);
+    "SET paradedb.joinscan_force_topk_as_agg = off".execute_and_discard_plans(conn);
     let sort_exec_plan = explain(conn, query);
     let sort_exec: Vec<T> = query.fetch(conn);
-    "SET paradedb.joinscan_force_topk_as_agg = on".execute(conn);
+    "SET paradedb.joinscan_force_topk_as_agg = on".execute_and_discard_plans(conn);
     let topk_agg_plan = explain(conn, query);
     let topk_agg: Vec<T> = query.fetch(conn);
 
@@ -243,11 +243,11 @@ fn topk_as_agg_matches_sort_exec(#[case] mode: Mode, mut conn: PgConnection) {
     assert_paths_agree::<(i32, i32, f32)>(
         &mut conn,
         r#"
-        SELECT t1.id, t2.id, paradedb.score(t1.id)
+        SELECT t1.id, t2.id, pdb.score(t1.id)
         FROM tka_t1 t1
         JOIN tka_t2 t2 ON t1.id = t2.t1_id
         WHERE t1.val ||| 'val 42 77'
-        ORDER BY paradedb.score(t1.id) DESC, t1.id ASC, t2.id ASC
+        ORDER BY pdb.score(t1.id) DESC, t1.id ASC, t2.id ASC
         LIMIT 8
         "#,
         8,
@@ -301,7 +301,7 @@ fn topk_as_agg_matches_sort_exec(#[case] mode: Mode, mut conn: PgConnection) {
             FROM tka_t1 t1
             JOIN tka_t2 t2 ON t1.id = t2.t1_id
             WHERE t1.val ||| 'val 42 77' AND t2.val ||| 'val 7 99'
-            ORDER BY paradedb.score(t1.id) + paradedb.score(t2.id) DESC, t1.id ASC, t2.id ASC
+            ORDER BY pdb.score(t1.id) + pdb.score(t2.id) DESC, t1.id ASC, t2.id ASC
             LIMIT 8
             "#,
             8,
@@ -384,11 +384,11 @@ fn topk_as_agg_matches_sort_exec(#[case] mode: Mode, mut conn: PgConnection) {
     assert_paths_agree::<(i32, f32)>(
         &mut conn,
         r#"
-        SELECT DISTINCT t1.id, paradedb.score(t1.id)
+        SELECT DISTINCT t1.id, pdb.score(t1.id)
         FROM tka_t1 t1
         JOIN tka_t2 t2 ON t1.id = t2.t1_id
         WHERE t1.val ||| 'val 42 77'
-        ORDER BY paradedb.score(t1.id) DESC, t1.id ASC
+        ORDER BY pdb.score(t1.id) DESC, t1.id ASC
         LIMIT 8
         "#,
         8,
@@ -587,11 +587,17 @@ fn window_aggregates_in_topk_agg(#[case] mode: Mode, mut conn: PgConnection) {
     assert!(!plan.contains("WindowAggExec"), "{plan}");
     let join_scan: Vec<Row> = query.fetch(&mut conn);
 
-    "SET paradedb.enable_join_custom_scan = off".execute(&mut conn);
+    "SET paradedb.enable_join_custom_scan = off".execute_and_discard_plans(&mut conn);
     let postgres: Vec<Row> = query.fetch(&mut conn);
 
     assert_eq!(postgres.len(), 10);
-    assert_eq!(join_scan, postgres);
+    assert_eq!(join_scan.len(), postgres.len());
+    let exact_columns = |row: &Row| (row.0, row.1, row.2, row.3, row.5, row.6);
+    for (actual, expected) in join_scan.iter().zip(&postgres) {
+        // Join Scan rounds AVG(integer) to 15 significant digits.
+        approx::assert_relative_eq!(actual.4, expected.4, max_relative = 1e-14);
+        assert_eq!(exact_columns(actual), exact_columns(expected));
+    }
 }
 
 /// DISTINCT folds into the same Top-K aggregate as the window aggregates,
@@ -649,7 +655,7 @@ fn distinct_window_aggregates_in_topk_agg(#[case] mode: Mode, mut conn: PgConnec
         "{join_scan:?}"
     );
 
-    "SET paradedb.enable_join_custom_scan = off".execute(&mut conn);
+    "SET paradedb.enable_join_custom_scan = off".execute_and_discard_plans(&mut conn);
     let postgres: Vec<Row> = query.fetch(&mut conn);
 
     assert_eq!(postgres.len(), 10);

@@ -34,7 +34,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use futures::executor::block_on;
-use lockfree_object_pool::MutexObjectPool;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -42,7 +41,7 @@ use sqlx::{Connection, PgConnection};
 
 use crate::fixtures::ConnExt;
 use crate::fixtures::db::Query;
-use crate::fixtures::fault_grace::{TransientKind, classify_transient};
+use crate::fixtures::fault_grace::{QgenConnectionPool, TransientKind, classify_transient};
 use crossrelgen::CrossRelExpr;
 use joingen::{JoinExpr, JoinType};
 use opexprgen::{ArrayQuantifier, Operator};
@@ -141,7 +140,7 @@ impl Column {
         self
     }
 
-    /// Whether this column is included in the BM25 index.
+    /// Whether this column is included in the ParadeDB index.
     ///
     /// Columns are marked unindexed almost exclusively to exercise heap-filter
     /// pushdown in `WHERE` clauses. Because ParadeDB's aggregate backends read
@@ -232,30 +231,49 @@ impl std::fmt::Display for SetupScript {
 /// Builds the schema every generator queries against and returns the SQL as a reproduction
 /// script, retrying transient faults per [`crate::fixtures::fault_grace`] (under a plain
 /// `cargo test` the first error panics). Each attempt runs in one transaction so a connection
-/// killed midway rolls back cleanly and the retry starts from scratch (`CREATE TABLE` has no
-/// `IF NOT EXISTS`). `BEGIN`/`COMMIT` are kept out of the returned script, which is replayed
-/// statement by statement.
+/// killed midway rolls back cleanly. If the connection is lost during `COMMIT`, the
+/// retry checks whether the fixture already committed before running its DDL again.
+/// `BEGIN`/`COMMIT` are kept out of the returned reproduction script.
 ///
-/// The seed also decides whether the BM25 indexes are `partition_by` (see `pick_partition_by`).
+/// The seed also decides whether the ParadeDB indexes are `partition_by` (see `pick_partition_by`).
 pub fn generated_queries_setup(
-    pool: &MutexObjectPool<PgConnection>,
+    pool: &QgenConnectionPool,
     tables: &[(&str, usize)],
     columns_def: &[Column],
 ) -> SetupScript {
     use crate::fixtures::fault_grace::{RetryError, sql_attempt};
-    let attempt = |conn: &mut PgConnection| -> Result<SetupScript, sqlx::Error> {
-        "BEGIN;".execute_result(conn)?;
-        match generated_queries_setup_inner(conn, tables, columns_def) {
-            Ok(setup_script) => {
-                "COMMIT;".execute_result(conn)?;
-                Ok(setup_script)
-            }
-            Err(err) => {
-                // Best effort: if the connection is already gone the server rolls back on its own.
-                let _ = "ROLLBACK;".execute_result(conn);
-                Err(err)
+    let mut pending_commit: Option<SetupScript> = None;
+    let mut attempt = |conn: &mut PgConnection| -> Result<SetupScript, sqlx::Error> {
+        // Each generator owns its test database. The fixture tables commit together,
+        // so the first table tells us whether the previous attempt committed.
+        if let Some(table) = pending_commit
+            .as_ref()
+            .and_then(|script| script.tables.first())
+        {
+            let committed = block_on(
+                sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+                    .bind(table)
+                    .fetch_one(&mut *conn),
+            )?;
+            if committed {
+                return Ok(pending_commit.take().expect("setup attempted a commit"));
             }
         }
+        pending_commit = None;
+
+        "BEGIN;".execute_result(conn)?;
+        let result = generated_queries_setup_inner(conn, tables, columns_def).and_then(|script| {
+            if let Err(error) = "COMMIT;".execute_result(conn) {
+                pending_commit = Some(script);
+                return Err(error);
+            }
+            Ok(script)
+        });
+        if result.is_err() {
+            // Best effort: if the connection is gone PostgreSQL ends the transaction.
+            let _ = "ROLLBACK;".execute_result(conn);
+        }
+        result
     };
     match crate::fixtures::fault_grace::retry_transient(pool, "generated queries setup", |conn| {
         sql_attempt(attempt(conn))
@@ -295,6 +313,17 @@ fn generated_queries_setup_inner(
         "-- qgen partition_by: {}\n",
         partition_by.as_deref().unwrap_or("none")
     ));
+
+    // An index with a vector field builds with a scalar `partition_by` only while
+    // `paradedb.vector_allow_scalar_partition` is on.
+    let has_vector_field = columns_def
+        .iter()
+        .any(|c| c.is_indexed && c.index_expression == Some(IndexExpression::VectorCosine));
+    if partition_by.is_some() && has_vector_field {
+        let allow_sql = "SET paradedb.vector_allow_scalar_partition = on;\n";
+        allow_sql.execute_result(conn)?;
+        setup_sql.push_str(allow_sql);
+    }
 
     let column_definitions = columns_def
         .iter()
@@ -519,6 +548,27 @@ where
         })
 }
 
+/// Controls `paradedb.hash_join_inlist_max_distinct_values`, switching DataFusion's
+/// `HashJoinExec` dynamic filter between `InListExpr` and `HashTableLookupExpr`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum InListPushdownThreshold {
+    /// `0`: every non-empty build side exceeds the cap and emits `HashTableLookupExpr`.
+    Disabled,
+    /// `7`: selective build sides emit `InListExpr`; larger ones emit `HashTableLookupExpr`.
+    SmallCap,
+    /// `DEFAULT` (`5000`): small property-test tables emit `InListExpr`.
+    Default,
+}
+
+/// Controls `paradedb.term_set_bitset_max_density_{unique,multi}` so small property-test
+/// segments exercise both `PreFilter` / `LinearScan` and index-driven `TermSetQuery` /
+/// `BitsetFromPostings` pushdown on unsorted integer join keys.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TermSetDensityPolicy {
+    Default,
+    Permissive,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct PgGucs {
     pub aggregate_custom_scan: bool,
@@ -541,6 +591,8 @@ pub struct PgGucs {
     /// Enable `RankJoinExec` and lower `paradedb.rank_join_min_rows` to `0` so small property-test
     /// tables exercise `RankJoinExec`.
     pub rank_join: bool,
+    pub inlist_pushdown: InListPushdownThreshold,
+    pub term_set_density: TermSetDensityPolicy,
 }
 
 /// When `PARADEDB_FORCE_PARALLEL=1` (or `=true`), the proptest `Arbitrary` impl pins
@@ -697,8 +749,19 @@ impl Arbitrary for PgGucs {
     type Strategy = BoxedStrategy<Self>;
 
     fn arbitrary_with(_: Self::Parameters) -> Self::Strategy {
-        any::<[bool; 12]>()
-            .prop_map(|b| {
+        (
+            any::<[bool; 12]>(),
+            prop_oneof![
+                Just(InListPushdownThreshold::Disabled),
+                Just(InListPushdownThreshold::SmallCap),
+                Just(InListPushdownThreshold::Default),
+            ],
+            prop_oneof![
+                Just(TermSetDensityPolicy::Default),
+                Just(TermSetDensityPolicy::Permissive),
+            ],
+        )
+            .prop_map(|(b, inlist_pushdown, term_set_density)| {
                 let mut g = Self {
                     aggregate_custom_scan: b[0],
                     custom_scan: b[1],
@@ -712,6 +775,8 @@ impl Arbitrary for PgGucs {
                     columnar_exec: b[9],
                     range_partitioned_join: b[10],
                     rank_join: b[11],
+                    inlist_pushdown,
+                    term_set_density,
                 };
                 if force_parallel() {
                     g.parallel_workers = true;
@@ -738,6 +803,8 @@ impl PgGucs {
             columnar_exec: false,
             range_partitioned_join: false,
             rank_join: false,
+            inlist_pushdown: InListPushdownThreshold::Default,
+            term_set_density: TermSetDensityPolicy::Default,
         }
     }
 
@@ -767,12 +834,14 @@ impl PgGucs {
             columnar_exec,
             range_partitioned_join,
             rank_join,
+            inlist_pushdown,
+            term_set_density,
         } = self;
 
         let max_parallel_workers = if *parallel_workers { 8 } else { 0 };
         let max_parallel_workers_per_gather = if *parallel_workers { 4 } else { 0 };
 
-        let mut gucs = String::with_capacity(512);
+        let mut gucs = String::with_capacity(640);
         writeln!(
             gucs,
             "{verb} paradedb.enable_aggregate_custom_scan TO {aggregate_custom_scan};"
@@ -828,6 +897,30 @@ impl PgGucs {
         } else {
             writeln!(gucs, "{verb} paradedb.rank_join_min_rows TO DEFAULT;").unwrap();
         }
+        let inlist_max_distinct = match inlist_pushdown {
+            InListPushdownThreshold::Disabled => "0",
+            InListPushdownThreshold::SmallCap => "7",
+            InListPushdownThreshold::Default => "DEFAULT",
+        };
+        writeln!(
+            gucs,
+            "{verb} paradedb.hash_join_inlist_max_distinct_values TO {inlist_max_distinct};"
+        )
+        .unwrap();
+        let bitset_density = match term_set_density {
+            TermSetDensityPolicy::Default => "DEFAULT",
+            TermSetDensityPolicy::Permissive => "1.0",
+        };
+        writeln!(
+            gucs,
+            "{verb} paradedb.term_set_bitset_max_density_unique TO {bitset_density};"
+        )
+        .unwrap();
+        writeln!(
+            gucs,
+            "{verb} paradedb.term_set_bitset_max_density_multi TO {bitset_density};"
+        )
+        .unwrap();
         // Pin `min_rows_per_worker` and `mpp_min_rows` low when we want parallel workers
         // (and MPP distributed execution) to be used on the small property-test tables.
         if *parallel_workers {
@@ -995,7 +1088,7 @@ pub fn compare_outcome_retrying<R, F>(
     baseline_query: &str,
     candidate_query: &str,
     gucs: &PgGucs,
-    pool: &MutexObjectPool<PgConnection>,
+    pool: &QgenConnectionPool,
     setup: &SetupScript,
     run_query: F,
 ) -> CaseOutcome
@@ -1019,7 +1112,7 @@ pub fn compare_outcome_retrying_on<R, F>(
     sides: &Sides,
     baseline_query: &str,
     candidate_query: &str,
-    pool: &MutexObjectPool<PgConnection>,
+    pool: &QgenConnectionPool,
     setup: &SetupScript,
     run_query: F,
 ) -> CaseOutcome
@@ -1066,7 +1159,7 @@ pub fn compare_plan_retrying(
     baseline_query: &str,
     candidate_query: &str,
     gucs: &PgGucs,
-    pool: &MutexObjectPool<PgConnection>,
+    pool: &QgenConnectionPool,
     setup: &SetupScript,
     expected_any: &[&str],
     forbidden_any: &[&str],
@@ -1088,7 +1181,7 @@ pub fn compare_plan_retrying_on(
     sides: &Sides,
     baseline_query: &str,
     candidate_query: &str,
-    pool: &MutexObjectPool<PgConnection>,
+    pool: &QgenConnectionPool,
     setup: &SetupScript,
     expected_any: &[&str],
     forbidden_any: &[&str],
@@ -1259,7 +1352,7 @@ where
     Ok(())
 }
 
-/// Panic-based comparison kept for the non-Antithesis generator tests (`json_pushdown`,
+/// Panic-based comparison kept for the generator tests that run outside DST (`json_pushdown`,
 /// `scalar_array_pushdown`), whose `run_query` closures panic on DB errors. Thin wrapper over
 /// [`compare_outcome`].
 pub fn compare<R, F>(

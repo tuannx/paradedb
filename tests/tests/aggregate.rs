@@ -23,7 +23,7 @@ use tests::fixtures::*;
 #[rstest]
 fn test_aggregate_with_mvcc(mut conn: PgConnection) {
     r#"
-    CALL paradedb.create_paradedb_test_table(table_name => 'bm25_search', schema_name => 'paradedb');
+    CALL pdb.create_paradedb_test_table(table_name => 'bm25_search', schema_name => 'paradedb');
     CREATE INDEX idxbm25_search ON paradedb.bm25_search
     USING paradedb (id, description, (category::pdb.unicode_words('normalizer=raw', 'columnar=true')), rating, in_stock, metadata, created_at, last_updated_date, latest_available_time);
     INSERT INTO paradedb.bm25_search (description, category, rating) VALUES
@@ -37,35 +37,24 @@ fn test_aggregate_with_mvcc(mut conn: PgConnection) {
 
     // Test with MVCC enabled (default)
     let result = r#"
-    SELECT paradedb.aggregate(
-        'paradedb.idxbm25_search',
-        paradedb.parse('description:keyboard'),
-        '{
-            "category": {
-                "terms": {
-                    "field": "category",
-                    "size": 10
-                }
-            }
-        }'::json
+    SELECT pdb.agg(
+        '{"terms": {"field": "category", "size": 10}}'::jsonb,
+        'transaction'
     )
+    FROM paradedb.bm25_search
+    WHERE description ||| 'keyboard'
     "#
     .fetch_one::<(serde_json::Value,)>(&mut conn);
 
     // Verify the aggregation results
-    let buckets = result
-        .0
-        .pointer("/category/buckets")
-        .unwrap()
-        .as_array()
-        .unwrap();
+    let buckets = result.0.pointer("/buckets").unwrap().as_array().unwrap();
     assert_eq!(buckets.len(), 1); // Should have 1 category
 }
 
 #[rstest]
 fn test_aggregate_without_mvcc(mut conn: PgConnection) {
     r#"
-    CALL paradedb.create_paradedb_test_table(table_name => 'bm25_search', schema_name => 'paradedb');
+    CALL pdb.create_paradedb_test_table(table_name => 'bm25_search', schema_name => 'paradedb');
     CREATE INDEX idxbm25_search ON paradedb.bm25_search
     USING paradedb (id, description, (category::pdb.unicode_words('normalizer=raw', 'columnar=true')), rating, in_stock, metadata, created_at, last_updated_date, latest_available_time);
     INSERT INTO paradedb.bm25_search (description, category, rating) VALUES
@@ -79,28 +68,16 @@ fn test_aggregate_without_mvcc(mut conn: PgConnection) {
 
     // Test with MVCC disabled
     let result = r#"
-    SELECT paradedb.aggregate(
-        'paradedb.idxbm25_search',
-        paradedb.parse('description:keyboard'),
-        '{
-            "category": {
-                "terms": {
-                    "field": "category",
-                    "size": 10
-                }
-            }
-        }'::json,
-        false
+    SELECT pdb.agg(
+        '{"terms": {"field": "category", "size": 10}}'::jsonb,
+        'raw'
     )
+    FROM paradedb.bm25_search
+    WHERE description ||| 'keyboard'
     "#
     .fetch_one::<(serde_json::Value,)>(&mut conn);
 
     // Verify the aggregation results
-    let buckets = result
-        .0
-        .pointer("/category/buckets")
-        .unwrap()
-        .as_array()
-        .unwrap();
+    let buckets = result.0.pointer("/buckets").unwrap().as_array().unwrap();
     assert_eq!(buckets.len(), 2); // Should have 2 categories
 }

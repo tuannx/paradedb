@@ -1,6 +1,6 @@
 DROP TABLE IF EXISTS issue3300;
 DROP TABLE IF EXISTS allowed_categories;
-CALL paradedb.create_paradedb_test_table(
+CALL pdb.create_paradedb_test_table(
         schema_name => 'public',
         table_name => 'issue3300'
      );
@@ -15,11 +15,6 @@ CREATE TABLE allowed_categories
 INSERT INTO allowed_categories (category)
 VALUES ('Electronics'),
        ('Clothing');
-
-SELECT COUNT(*)
-FROM issue3300
-WHERE category @@@
-      paradedb.term_set(terms => ARRAY(SELECT paradedb.term('category', category) FROM allowed_categories LIMIT 5));
 
 SELECT COUNT(*)
 FROM issue3300

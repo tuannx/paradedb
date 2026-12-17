@@ -33,8 +33,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use crate::index::reader::vector::{SharedVectorRouting, VectorRoutingResults};
+use crate::scan::vector_metrics::{VectorScanMetrics, collects_vector_metrics};
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use datafusion::common::stats::{ColumnStatistics, Precision};
@@ -55,8 +56,8 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use datafusion_distributed::{
-    DesiredTaskCountEvent, DesiredTaskCountEventResponse, ScaleUpLeafNodeEvent,
-    ScaleUpLeafNodeEventResponse,
+    DesiredTaskCountEvent, DesiredTaskCountEventResponse, FloatGaugeMetricExt, MaxFloatGaugeMetric,
+    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse,
 };
 use datafusion_proto::physical_plan::{
     PhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
@@ -64,9 +65,9 @@ use datafusion_proto::physical_plan::{
 use futures::Stream;
 use pgrx::pg_sys;
 use tantivy::Score;
-use tantivy::vector::VectorFilterStrategy;
+use tantivy::vector::{Nulls, VectorFilterStrategy};
 
-use crate::api::{HashMap, OrderByInfo};
+use crate::api::{HashMap, OrderByFeature, OrderByInfo};
 use crate::index::fast_fields_helper::FFHelper;
 use crate::index::fast_fields_helper::{FieldDelivery, WhichFastField};
 use crate::index::mvcc::MvccSatisfies;
@@ -77,7 +78,7 @@ use crate::postgres::customscan::explain::ExplainFormat;
 use crate::postgres::customscan::mpp::interrupt::check_for_cancel;
 use crate::postgres::customscan::mpp::{run_on_main_thread, try_run_on_main_thread};
 use crate::postgres::customscan::parallel::segment_view;
-use crate::postgres::heap::VisibilityChecker;
+use crate::postgres::heap::{TopKRetryState, VisibilityChecker};
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::utils::ExprContextGuard;
 use crate::query::SearchQueryInput;
@@ -91,7 +92,9 @@ pub use crate::scan::lazy_sort::{
     LazyParallelMode, LazySortConfig, LazySortTelemetry, LazySortTelemetryState, TopKSelectivity,
 };
 use crate::scan::pre_filter::{
-    InListLinearFallback, PreFilter, collect_filters, try_dynamic_filter_pushdown,
+    DynamicFilterPushdownEligibility, DynamicFilterPushdownOutcome, DynamicFilterStrategySinks,
+    InListLinearFallback, PreFilter, classify_dynamic_filter_pushdown, collect_filters,
+    try_dynamic_filter_pushdown,
 };
 use crate::scan::range_partitioning::{
     RangePartitioning, RangeSplitPoints, RangeSplitPointsDataFusionExt,
@@ -215,6 +218,7 @@ pub struct PgSearchScanPlan {
     pub scan_mode: crate::scan::ScanMode,
     /// Optional iterative Top-K windowing configuration.
     lazy_sort: Option<LazySortConfig>,
+    topk_retry_state: Option<TopKRetryState>,
     /// Fallback ExprContext guard created during dispatch decode when heap filters are present
     /// but no external ExprContext was supplied through the codec. Kept alive on the plan so
     /// the underlying ExprContext remains valid across execution.
@@ -246,6 +250,7 @@ impl Clone for PgSearchScanPlan {
             partition_segments: self.partition_segments.clone(),
             scan_mode: self.scan_mode.clone(),
             lazy_sort: self.lazy_sort.clone(),
+            topk_retry_state: self.topk_retry_state.clone(),
             _expr_context_guard: self._expr_context_guard.clone(),
         }
     }
@@ -375,6 +380,7 @@ impl PgSearchScanPlan {
             partition_segments: None,
             scan_mode,
             lazy_sort: None,
+            topk_retry_state: None,
             _expr_context_guard: None,
         }
     }
@@ -388,9 +394,11 @@ impl PgSearchScanPlan {
     /// `RankJoinRule` later populates `ordering`, secondary tie-breakers, and `initial_window`.
     pub fn with_vector_order_by(mut self, vector_order_by: Option<OrderByInfo>) -> Self {
         if let Some(order_by) = vector_order_by {
-            let (field, _, _) = order_by
-                .as_vector_distance()
-                .expect("vector ordering must reference a vector field");
+            // Only the field: a parameter's query vector is resolved at execution, after a plain
+            // EXPLAIN has built this plan.
+            let OrderByFeature::VectorDistance { name: field, .. } = &order_by.feature else {
+                panic!("vector ordering must reference a vector field");
+            };
             run_on_main_thread(|token| {
                 let mut state = self.state.lock().unwrap();
                 let scan_state = match &mut *state {
@@ -428,6 +436,11 @@ impl PgSearchScanPlan {
             .filter(|ob| ob.is_vector_distance())
     }
 
+    /// Visibility feedback shared with this scan's ranked stream.
+    pub fn topk_retry_state(&self) -> Option<TopKRetryState> {
+        self.topk_retry_state.clone()
+    }
+
     /// Configures this scan to execute iterative, expanding-window Top-K pulls via
     /// `SearchIndexReader::search_top_k_in_segments` (or range-filtered variants when
     /// range-partitioned) instead of streaming segment-by-segment.
@@ -443,6 +456,10 @@ impl PgSearchScanPlan {
             if let ExecutionState::Shared { parallel_state, .. } = &mut *state_guard {
                 *parallel_state = None;
             }
+        }
+        if lazy_sort.orderby_info.is_some() && lazy_sort.initial_window > 0.0 {
+            self.topk_retry_state
+                .get_or_insert_with(TopKRetryState::default);
         }
         self.lazy_sort = Some(lazy_sort);
         self.rebuild_properties_with_schema(schema);
@@ -583,6 +600,7 @@ impl PgSearchScanPlan {
             partition_segments: self.partition_segments.clone(),
             scan_mode: self.scan_mode.clone(),
             lazy_sort: self.lazy_sort.clone(),
+            topk_retry_state: self.topk_retry_state.clone(),
             _expr_context_guard: self._expr_context_guard.clone(),
         })
     }
@@ -758,26 +776,28 @@ impl PgSearchScanPlan {
         })
     }
 
+    /// Total document count across the opened index reader (falling back to
+    /// `planner_estimated_rows` if execution state is uninitialized or consumed).
+    pub fn total_docs(&self) -> u64 {
+        let state_guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*state_guard {
+            ExecutionState::Shared { scan_state, .. }
+            | ExecutionState::RangePartitioned { scan_state, .. } => {
+                crate::postgres::customscan::mpp::run_on_main_thread(|token| {
+                    scan_state.get(token).reader.total_docs()
+                })
+            }
+            ExecutionState::Consumed | ExecutionState::Uninitialized => self.planner_estimated_rows,
+        }
+    }
+
     /// Estimated fraction `[0.0, 1.0]` of index documents matched by this scan
     /// (`planner_estimated_rows / total_docs`).
     pub fn estimated_selectivity(&self) -> TopKSelectivity {
-        let total_docs = {
-            let state_guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &*state_guard {
-                ExecutionState::Shared { scan_state, .. }
-                | ExecutionState::RangePartitioned { scan_state, .. } => {
-                    crate::postgres::customscan::mpp::run_on_main_thread(|token| {
-                        scan_state.get(token).reader.total_docs()
-                    })
-                }
-                ExecutionState::Consumed | ExecutionState::Uninitialized => {
-                    self.planner_estimated_rows
-                }
-            }
-        };
+        let total_docs = self.total_docs();
         if total_docs == 0 {
             TopKSelectivity::ALL
         } else {
@@ -1003,7 +1023,8 @@ impl PgSearchScanPlan {
     /// Tantivy's specialized `SortByStaticFastValue` Top-K collector in `LazySortMode`.
     ///
     /// TODO: Support `is_raw_sortable()` string and bytes fast fields as the primary sort key in
-    /// `RankJoinRule` and `RankJoinExec`: <https://github.com/paradedb/paradedb/issues/7244>.
+    /// `RankJoinExec` (`RankJoinRule`'s lazy-sorted probe path already does):
+    /// <https://github.com/paradedb/paradedb/issues/7244>.
     pub fn is_sortable_fast_field(&self, col_idx: usize) -> bool {
         self.check_scalar_search_field(col_idx, |delivery, sf| {
             delivery == crate::index::fast_fields_helper::FieldDelivery::Eager
@@ -1012,18 +1033,23 @@ impl PgSearchScanPlan {
         })
     }
 
-    /// Returns `true` if `col_idx` refers to a scalar fast-field column that can be used as a
-    /// secondary tie-breaker at `position` (`> 0`) in `LazySortConfig`'s `orderby_info`.
-    pub fn is_sortable_tiebreaker_field(&self, col_idx: usize, position: usize) -> bool {
+    /// Returns `true` if `col_idx` refers to a scalar, raw-sortable fast-field column that can be
+    /// used as the sort key at `position` in `LazySortConfig`'s `orderby_info`.
+    pub fn is_sortable_at_position(&self, col_idx: usize, position: usize) -> bool {
         self.check_scalar_search_field(col_idx, |_, sf| {
-            crate::postgres::customscan::orderby::sortable_at_position(&sf.field_type(), position)
+            sf.is_raw_sortable()
+                && crate::postgres::customscan::orderby::sortable_at_position(
+                    &sf.field_type(),
+                    position,
+                )
         })
     }
 
-    /// Returns `true` if `col_idx` refers to a scalar, eager index column whose name, Arrow
-    /// [`DataType`], and [`crate::schema::SearchIndexSchema`] entry are supported by
-    /// [`crate::scan::pre_filter::try_convert_rank_lookup_to_query`] for `RA` point lookups.
-    pub fn supports_ra_lookup_column(&self, col_idx: usize) -> bool {
+    fn check_scalar_eager_column(
+        &self,
+        col_idx: usize,
+        check: impl FnOnce(&str, &DataType, &crate::schema::SearchIndexSchema) -> bool,
+    ) -> bool {
         let schema = self.schema();
         let Some(arrow_field) = schema.fields().get(col_idx) else {
             return false;
@@ -1047,15 +1073,27 @@ impl PgSearchScanPlan {
                         return false;
                     };
                     name == arrow_field.name()
-                        && crate::scan::pre_filter::supports_ra_lookup_column(
-                            name,
-                            arrow_field.data_type(),
-                            ss.reader.schema(),
-                        )
+                        && check(name, arrow_field.data_type(), ss.reader.schema())
                 })
             }
             ExecutionState::Uninitialized | ExecutionState::Consumed => false,
         }
+    }
+
+    /// Returns `true` if `col_idx` refers to a scalar, eager index column whose name, Arrow
+    /// [`DataType`], and [`crate::schema::SearchIndexSchema`] entry are supported by
+    /// [`crate::scan::pre_filter::try_convert_rank_lookup_to_query`] for `RA` point lookups.
+    pub fn supports_ra_lookup_column(&self, col_idx: usize) -> bool {
+        self.check_scalar_eager_column(col_idx, crate::scan::pre_filter::supports_ra_lookup_column)
+    }
+
+    /// Returns `true` when `col_idx` is a scalar eager field supported for Tantivy dynamic join
+    /// filter pushdown (`InListExpr` and `HashTableLookupExpr`) at any build-side cardinality.
+    pub fn supports_probe_dynamic_filter_column(&self, col_idx: usize) -> bool {
+        self.check_scalar_eager_column(
+            col_idx,
+            crate::scan::pre_filter::supports_probe_dynamic_filter_column,
+        )
     }
 
     /// Rebuilds this scan with deferred columns moved into it: the `fetch_at_scan` names
@@ -1081,7 +1119,7 @@ impl PgSearchScanPlan {
             .deferred_fields
             .iter()
             .filter(|d| eager.contains(&d.name))
-            .map(|d| (d.name.clone(), decoded_data_type(d.is_bytes, d.cardinality)))
+            .map(|d| (d.name.clone(), decoded_data_type(d.terms, d.cardinality)))
             .collect();
         plan.deferred_fields.retain(|d| !eager.contains(&d.name));
         plan.eager_fields
@@ -1638,7 +1676,7 @@ fn strategy_name(strategy: tantivy::query::StrategyTag) -> &'static str {
 }
 
 impl DisplayAs for PgSearchScanPlan {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if let Some(ref partition_segments) = self.partition_segments {
             write!(
                 f,
@@ -1704,6 +1742,16 @@ impl DisplayAs for PgSearchScanPlan {
         if let Some(ref lazy_sort) = self.lazy_sort {
             write!(f, ", lazy_sort={}", lazy_sort.initial_window as usize)?;
         }
+        if let Some(OrderByFeature::VectorDistance {
+            distinct_by: Some(key),
+            ..
+        }) = self.vector_order_by().map(|order_by| &order_by.feature)
+        {
+            write!(f, ", distinct_by={}", key.field)?;
+            if key.nulls == Nulls::Exclude {
+                write!(f, " (excludes nulls)")?;
+            }
+        }
         // Only a projected deferred column leaves the scan as ordinals; a string column the
         // plan did not defer is decoded here whatever the setting says.
         let schema = self.properties.eq_properties.schema();
@@ -1725,7 +1773,23 @@ impl DisplayAs for PgSearchScanPlan {
             write!(f, ", eager=[{}]", self.eager_fields.join(", "))?;
         }
         if !self.dynamic_filters.is_empty() {
-            write!(f, ", dynamic_filters={}", self.dynamic_filters.len())?;
+            match t {
+                // EXPLAIN ANALYZE displays the plan in `Verbose`: each filter with the value it
+                // ended with, or `DynamicFilter [ empty ]` if its producer (e.g. a `HashJoinExec`
+                // build side or a `SortExec` Top K) never published one. Long `IN` lists are
+                // shortened.
+                DisplayFormatType::Verbose => write!(
+                    f,
+                    ", dynamic_filters={}",
+                    crate::scan::dynamic_filter_display::display_dynamic_filters(
+                        &self.dynamic_filters
+                    )
+                )?,
+                // Before execution (plain EXPLAIN), every filter is still empty: count them.
+                DisplayFormatType::Default | DisplayFormatType::TreeRender => {
+                    write!(f, ", dynamic_filters={}", self.dynamic_filters.len())?
+                }
+            }
         }
         // A deferred check is already named by the `VisibilityFilterExec` that
         // runs it. A scan that checks itself has no such witness, so only that
@@ -1946,7 +2010,7 @@ impl PgSearchScanPlan {
     fn execute_inner(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         #[cfg(debug_assertions)]
         crate::postgres::customscan::mpp::try_run_on_main_thread(|_token| {
@@ -2072,7 +2136,13 @@ impl PgSearchScanPlan {
             VectorRouting::Local
         };
 
+        let vector_metrics = (self.vector_order_by().is_some()
+            && collects_vector_metrics(context.session_config()))
+        .then(|| VectorScanMetrics::new(&self.metrics, target_partition));
+
         let stream_ctx = ScanStreamContext {
+            vector_metrics,
+            vector_filtered: !self.resolved_query.is_match_all(),
             vector_routing,
             scan_state,
             parallel_state,
@@ -2089,7 +2159,11 @@ impl PgSearchScanPlan {
         };
 
         let stream: Pin<Box<dyn Stream<Item = Result<RecordBatch>>>> = match lazy_sort {
-            Some(lazy_sort) => Box::pin(build_lazy_sort_stream(stream_ctx, lazy_sort)),
+            Some(lazy_sort) => Box::pin(build_lazy_sort_stream(
+                stream_ctx,
+                lazy_sort,
+                self.topk_retry_state.clone(),
+            )),
             None => Box::pin(build_standard_stream(stream_ctx)),
         };
 
@@ -2104,6 +2178,10 @@ impl PgSearchScanPlan {
 }
 
 pub(super) struct ScanStreamContext {
+    /// Where a vector Top-K publishes its statistics, when EXPLAIN ANALYZE asked for them.
+    pub(super) vector_metrics: Option<VectorScanMetrics>,
+    /// Whether the scan's own query filters the vector search.
+    pub(super) vector_filtered: bool,
     pub(super) vector_routing: VectorRouting,
     pub(super) scan_state: Box<crate::postgres::customscan::mpp::MainThread<ScanState>>,
     pub(super) parallel_state:
@@ -2120,11 +2198,81 @@ pub(super) struct ScanStreamContext {
     pub(super) rows_pruned: Option<Count>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushdownMetricState {
+    NotPushed,
+    PendingRecord,
+    Recorded,
+}
+
+struct PushdownMetricChannel {
+    metric_prefix: &'static str,
+    sink: Arc<AtomicU8>,
+    state: PushdownMetricState,
+}
+
+impl PushdownMetricChannel {
+    fn new(metric_prefix: &'static str, pushed: bool, sink: Arc<AtomicU8>) -> Self {
+        Self {
+            metric_prefix,
+            sink,
+            state: if pushed {
+                PushdownMetricState::PendingRecord
+            } else {
+                PushdownMetricState::NotPushed
+            },
+        }
+    }
+
+    fn is_pushed(&self) -> bool {
+        self.state != PushdownMetricState::NotPushed
+    }
+
+    fn record(&mut self, plan_metrics: &ExecutionPlanMetricsSet, target_partition: usize, tag: u8) {
+        let strategy =
+            tantivy::query::StrategyTag::try_from(tag).unwrap_or(tantivy::query::StrategyTag::None);
+        let metric_name = if matches!(strategy, tantivy::query::StrategyTag::None) {
+            self.metric_prefix.to_string()
+        } else {
+            format!("{}_{}", self.metric_prefix, strategy_name(strategy))
+        };
+        MetricBuilder::new(plan_metrics)
+            .counter(metric_name, target_partition)
+            .add(1);
+        self.state = PushdownMetricState::Recorded;
+    }
+
+    fn flush(
+        &mut self,
+        plan_metrics: &ExecutionPlanMetricsSet,
+        target_partition: usize,
+        exhausted: bool,
+    ) {
+        if self.state != PushdownMetricState::PendingRecord {
+            return;
+        }
+        let tag = self.sink.load(Ordering::Relaxed);
+        if tag > 0 || exhausted {
+            self.record(plan_metrics, target_partition, tag);
+        }
+    }
+
+    fn flush_ra(&mut self, plan_metrics: &ExecutionPlanMetricsSet, target_partition: usize) {
+        if self.state == PushdownMetricState::Recorded {
+            return;
+        }
+        let tag = self.sink.load(Ordering::Relaxed);
+        if tag > 0 {
+            self.record(plan_metrics, target_partition, tag);
+        }
+    }
+}
+
 pub(super) struct FilterStepMetrics {
-    pub(super) strategy_sink: Arc<AtomicU8>,
-    pub(super) pushed: bool,
-    pushdown_metric_recorded: bool,
-    score_pushdown_metric_recorded: bool,
+    inlist: PushdownMetricChannel,
+    hash: PushdownMetricChannel,
+    /// The highest score threshold pushed into the scorer, registered once one is pushed.
+    score_threshold: Option<MaxFloatGaugeMetric>,
     flushed_rows_scanned: usize,
     flushed_rows_pruned: usize,
 }
@@ -2132,6 +2280,7 @@ pub(super) struct FilterStepMetrics {
 impl FilterStepMetrics {
     pub(super) fn init(
         reader: &mut SearchIndexReader,
+        scan_schema: &Schema,
         dynamic_filters: &mut Vec<Arc<dyn PhysicalExpr>>,
         linear_fallback: InListLinearFallback,
     ) -> Self {
@@ -2139,25 +2288,42 @@ impl FilterStepMetrics {
         // Initialize the search inside the stream so that for HashJoin this block is
         // evaluated lazily during the first `poll_next`, after the build side has completed
         // and dynamic filters are published.
-        let strategy_sink = Arc::new(AtomicU8::new(0));
-        let pushed = if !dynamic_filters.is_empty() {
+        let inlist_sink = Arc::new(AtomicU8::new(0));
+        let hash_sink = Arc::new(AtomicU8::new(0));
+        let outcome = if !dynamic_filters.is_empty() {
             try_dynamic_filter_pushdown(
                 reader,
+                scan_schema,
                 dynamic_filters,
-                Some(strategy_sink.clone()),
+                DynamicFilterStrategySinks::new(Some(inlist_sink.clone()), Some(hash_sink.clone())),
                 linear_fallback,
             )
         } else {
-            false
+            DynamicFilterPushdownOutcome::default()
         };
         Self {
-            strategy_sink,
-            pushed,
-            pushdown_metric_recorded: false,
-            score_pushdown_metric_recorded: false,
+            inlist: PushdownMetricChannel::new(
+                "dynamic_filter_pushdown",
+                outcome.inlist,
+                inlist_sink,
+            ),
+            hash: PushdownMetricChannel::new(
+                "dynamic_filter_pushdown_hash",
+                outcome.hash,
+                hash_sink,
+            ),
+            score_threshold: None,
             flushed_rows_scanned: 0,
             flushed_rows_pruned: 0,
         }
+    }
+
+    pub(super) fn any_pushed(&self) -> bool {
+        self.inlist.is_pushed() || self.hash.is_pushed()
+    }
+
+    pub(super) fn inlist_sink(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.inlist.sink)
     }
 
     pub(super) fn flush(
@@ -2169,15 +2335,11 @@ impl FilterStepMetrics {
         rows_pruned: &Option<Count>,
         exhausted: bool,
     ) {
-        if self.pushed && !self.pushdown_metric_recorded {
-            let tag = self.strategy_sink.load(Ordering::Relaxed);
-            if tag > 0 || exhausted {
-                self.record_strategy_metric(plan_metrics, target_partition, tag);
-            }
-        }
+        self.inlist.flush(plan_metrics, target_partition, exhausted);
+        self.hash.flush(plan_metrics, target_partition, exhausted);
 
-        if scanner.score_threshold_pushed && !self.score_pushdown_metric_recorded {
-            self.record_score_metric(plan_metrics, target_partition);
+        if let Some(threshold) = scanner.max_pushed_score_threshold {
+            self.record_score_threshold(plan_metrics, target_partition, threshold);
         }
 
         if let Some(counter) = rows_scanned {
@@ -2203,16 +2365,11 @@ impl FilterStepMetrics {
         target_partition: usize,
         rows_scanned: &Option<Count>,
         rows_pruned: &Option<Count>,
-        ra_score_pushed: bool,
+        ra_score_threshold: Option<Score>,
     ) {
-        if !self.pushdown_metric_recorded {
-            let tag = self.strategy_sink.load(Ordering::Relaxed);
-            if tag > 0 {
-                self.record_strategy_metric(plan_metrics, target_partition, tag);
-            }
-        }
-        if ra_score_pushed && !self.score_pushdown_metric_recorded {
-            self.record_score_metric(plan_metrics, target_partition);
+        self.inlist.flush_ra(plan_metrics, target_partition);
+        if let Some(threshold) = ra_score_threshold {
+            self.record_score_threshold(plan_metrics, target_partition, threshold);
         }
         self.flush(
             scanner,
@@ -2224,40 +2381,30 @@ impl FilterStepMetrics {
         );
     }
 
-    fn record_strategy_metric(
+    /// Records `threshold` in `dynamic_filter_pushdown_score`, which displays the highest score
+    /// threshold that a Top K dynamic filter pushed into the scorer. Thresholds only rise, so
+    /// that is the last one.
+    fn record_score_threshold(
         &mut self,
         plan_metrics: &ExecutionPlanMetricsSet,
         target_partition: usize,
-        tag: u8,
+        threshold: Score,
     ) {
-        let strategy =
-            tantivy::query::StrategyTag::try_from(tag).unwrap_or(tantivy::query::StrategyTag::None);
-        let metric_name = if matches!(strategy, tantivy::query::StrategyTag::None) {
-            "dynamic_filter_pushdown".to_string()
-        } else {
-            format!("dynamic_filter_pushdown_{}", strategy_name(strategy))
-        };
-        MetricBuilder::new(plan_metrics)
-            .counter(metric_name, target_partition)
-            .add(1);
-        self.pushdown_metric_recorded = true;
-    }
-
-    fn record_score_metric(
-        &mut self,
-        plan_metrics: &ExecutionPlanMetricsSet,
-        target_partition: usize,
-    ) {
-        MetricBuilder::new(plan_metrics)
-            .counter("dynamic_filter_pushdown_score", target_partition)
-            .add(1);
-        self.score_pushdown_metric_recorded = true;
+        self.score_threshold
+            .get_or_insert_with(|| {
+                MetricBuilder::new(plan_metrics)
+                    .with_partition(target_partition)
+                    .max_float_gauge("dynamic_filter_pushdown_score")
+            })
+            .set_max(f64::from(threshold));
     }
 }
 
 /// Builds the standard segment-by-segment stream for a `PgSearchScanPlan` when `lazy_sort` is `None`.
 fn build_standard_stream(ctx: ScanStreamContext) -> impl Stream<Item = Result<RecordBatch>> {
     let ScanStreamContext {
+        vector_metrics: _,
+        vector_filtered: _,
         vector_routing: _,
         mut scan_state,
         parallel_state,
@@ -2283,6 +2430,7 @@ fn build_standard_stream(ctx: ScanStreamContext) -> impl Stream<Item = Result<Re
                 let ss = scan_state.get_mut(token);
                 let filter_metrics = FilterStepMetrics::init(
                     &mut ss.reader,
+                    &schema,
                     &mut dynamic_filters,
                     InListLinearFallback::KeepAsPreFilter,
                 );
@@ -2657,41 +2805,120 @@ pub fn visit_scan_nodes(plan: &Arc<dyn ExecutionPlan>, visit: &mut impl FnMut(&P
     }
 }
 
-/// Returns `true` when `plan` contains a `HashJoinExec` whose probe (`right`) input has a
-/// lazy-sorted [`PgSearchScanPlan`] leaf.
-fn plan_has_lazy_sort_probe_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if let Some(join) = plan.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>() {
-        let mut probe_has_lazy_sort = false;
-        visit_scan_nodes(join.right(), &mut |scan| {
-            if scan.lazy_sort().is_some() {
-                probe_has_lazy_sort = true;
-            }
-        });
-        if probe_has_lazy_sort {
-            return true;
-        }
-    }
-    if let Some(fp) = plan.downcast_ref::<FilterPassthroughExec>() {
-        return plan_has_lazy_sort_probe_join(fp.inner());
-    }
-    plan.children()
-        .into_iter()
-        .any(plan_has_lazy_sort_probe_join)
+#[derive(Clone, Copy, Debug)]
+struct RoutingSelectivityInputs {
+    base_match_fraction: f64,
+    join_filter: DynamicJoinFilter,
 }
 
-/// Returns the [`crate::gucs::InListPushdownMode`] for `plan` based on whether any `HashJoinExec`
-/// probes a `lazy_sort` [`PgSearchScanPlan`].
-///
-/// TODO: Once `HashTableLookupExpr` is pushed into Tantivy as a fast-field / candidate scorer,
-/// `lazy_sort` probe joins will no longer need an elevated session-wide `InList` cap (which
-/// currently also affects any sibling unsorted `HashJoinExec` in the same plan), and
-/// `InListPushdownMode` + this walk can be removed.
-pub fn plan_inlist_pushdown_mode(plan: &Arc<dyn ExecutionPlan>) -> crate::gucs::InListPushdownMode {
-    if plan_has_lazy_sort_probe_join(plan) {
-        crate::gucs::InListPushdownMode::LazySortProbe
-    } else {
-        crate::gucs::InListPushdownMode::Standard
+#[derive(Clone, Copy, Debug)]
+enum DynamicJoinFilter {
+    /// No pushable dynamic join filter exists on this scan; the static query is final.
+    None,
+    /// A dynamic join filter can push down on workers with estimated selectivity
+    /// `join_selectivity` and known shortlist post-filter eligibility.
+    Present {
+        join_selectivity: TopKSelectivity,
+        shortlist_post_filter: ShortlistPostFilter,
+        pushdown: JoinFilterPushdownCertainty,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinFilterPushdownCertainty {
+    /// Pushdown is guaranteed regardless of build-side cardinality (`Auto` / `Hash`).
+    Guaranteed,
+    /// Pushdown depends on runtime build-side cardinality fitting in `InListExpr`; route
+    /// conservatively for the smaller of the pushed and unpushed match fractions so workers
+    /// never under-provision clusters if pushdown does not fire.
+    Conditional,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortlistPostFilter {
+    /// Workers will select `PostFilterStage::AfterQuantizedScoring` (each opened cluster charges
+    /// `1.0` work unit regardless of true join selectivity).
+    Eligible,
+    /// Workers will use `Pre` or `PostFilterStage::BeforeQuantizedScoring`.
+    Ineligible,
+}
+
+fn routing_match_fraction(inputs: RoutingSelectivityInputs) -> f64 {
+    let base = inputs.base_match_fraction.clamp(0.0, 1.0);
+    match inputs.join_filter {
+        DynamicJoinFilter::None => base,
+        DynamicJoinFilter::Present {
+            join_selectivity,
+            shortlist_post_filter,
+            pushdown,
+        } => {
+            let pushed = match shortlist_post_filter {
+                ShortlistPostFilter::Eligible => 1.0,
+                ShortlistPostFilter::Ineligible => (base * join_selectivity.0).clamp(0.0, 1.0),
+            };
+            match pushdown {
+                JoinFilterPushdownCertainty::Guaranteed => pushed,
+                JoinFilterPushdownCertainty::Conditional => pushed.min(base),
+            }
+        }
     }
+}
+
+fn estimate_routing_match_fraction(
+    scan: &PgSearchScanPlan,
+    reader: &SearchIndexReader,
+    field_name: &crate::api::FieldName,
+) -> f64 {
+    let base_match_fraction = reader.estimate_vector_match_fraction();
+    let eligibility = classify_dynamic_filter_pushdown(
+        &scan.dynamic_filters,
+        &scan.schema(),
+        reader.schema(),
+        crate::gucs::hash_join_filter_pushdown(),
+    );
+
+    let (pushdown, dyn_uses_fast_fields) = match eligibility {
+        DynamicFilterPushdownEligibility::None => {
+            return routing_match_fraction(RoutingSelectivityInputs {
+                base_match_fraction,
+                join_filter: DynamicJoinFilter::None,
+            });
+        }
+        DynamicFilterPushdownEligibility::Conditional { uses_fast_fields } => {
+            (JoinFilterPushdownCertainty::Conditional, uses_fast_fields)
+        }
+        DynamicFilterPushdownEligibility::Guaranteed { uses_fast_fields } => {
+            (JoinFilterPushdownCertainty::Guaranteed, uses_fast_fields)
+        }
+    };
+
+    let join_selectivity = scan
+        .lazy_sort()
+        .map_or(TopKSelectivity::ALL, |ls| ls.unpushed_join_selectivity);
+    let estimated_matches = (reader.estimate_vector_matches() * join_selectivity.0).ceil() as usize;
+    let static_uses_fast_fields = match reader.vector_filter_strategy {
+        Some(VectorFilterStrategy::Post { .. }) => true,
+        Some(VectorFilterStrategy::Pre { uses_fast_fields }) => uses_fast_fields,
+        None => reader.weight().uses_fast_fields(),
+    };
+    let uses_fast_fields = static_uses_fast_fields || dyn_uses_fast_fields;
+    let shortlist_post_filter = if reader
+        .supports_shortlist_post_filter(field_name, estimated_matches, uses_fast_fields)
+        .unwrap_or(false)
+    {
+        ShortlistPostFilter::Eligible
+    } else {
+        ShortlistPostFilter::Ineligible
+    };
+
+    routing_match_fraction(RoutingSelectivityInputs {
+        base_match_fraction,
+        join_filter: DynamicJoinFilter::Present {
+            join_selectivity,
+            shortlist_post_filter,
+            pushdown,
+        },
+    })
 }
 
 pub fn prepare_vector_routing(plan: &Arc<dyn ExecutionPlan>) {
@@ -2712,21 +2939,22 @@ pub fn prepare_vector_routing(plan: &Arc<dyn ExecutionPlan>) {
                 | ExecutionState::RangePartitioned { scan_state, .. } => scan_state.get_mut(token),
                 ExecutionState::Consumed | ExecutionState::Uninitialized => return,
             };
+            let match_fraction = estimate_routing_match_fraction(scan, &scan_state.reader, name);
             let key = serde_json::to_vec(&(
                 scan_state.source_idx,
                 scan.indexrelid,
                 name,
                 query,
                 scan.resolved_query(),
+                match_fraction.to_bits(),
             ))
             .expect("vector routing identity must serialize");
             let plan = plans.entry(key).or_insert_with(|| {
-                // Build-side join filters are not available until workers execute.
                 Arc::new(SharedVectorRouting::from(
                     scan_state.reader.vector_routing_plan(
                         name,
                         query,
-                        0.0,
+                        match_fraction,
                         scan_state.reader.vector_search_budget(name),
                     ),
                 ))
@@ -2746,6 +2974,7 @@ pub fn prepare_vector_routing(plan: &Arc<dyn ExecutionPlan>) {
 pub struct CtidResolver {
     pub indexrelid: u32,
     pub ffhelper: Arc<FFHelper>,
+    pub topk_retry_state: Option<TopKRetryState>,
 }
 
 impl std::fmt::Debug for CtidResolver {
@@ -2757,10 +2986,15 @@ impl std::fmt::Debug for CtidResolver {
 }
 
 impl CtidResolver {
-    pub fn new(indexrelid: u32, ffhelper: Arc<FFHelper>) -> Self {
+    pub fn new(
+        indexrelid: u32,
+        ffhelper: Arc<FFHelper>,
+        topk_retry_state: Option<TopKRetryState>,
+    ) -> Self {
         Self {
             indexrelid,
             ffhelper,
+            topk_retry_state,
         }
     }
 }
@@ -2777,7 +3011,11 @@ pub fn find_ctid_resolver_for_plan_position(
             && scan.deferred_ctid_plan_position() == Some(plan_position)
             && let Some(ffhelper) = scan.ffhelper()
         {
-            found = Some(CtidResolver::new(scan.indexrelid, ffhelper));
+            found = Some(CtidResolver::new(
+                scan.indexrelid,
+                ffhelper,
+                scan.topk_retry_state(),
+            ));
         }
     });
     found
@@ -2961,118 +3199,5 @@ mod tests {
 
         assert_eq!(plan.lazy_sort().map(|ls| ls.initial_window), Some(25.0));
         assert_eq!(plan.properties().output_ordering(), ordering.as_ref());
-    }
-
-    #[pg_test]
-    fn plan_inlist_pushdown_mode_cases() {
-        use arrow_schema::{DataType, Field};
-        use datafusion::logical_expr::JoinType;
-        use datafusion::physical_plan::ExecutionPlan;
-        use datafusion::physical_plan::expressions::Column;
-        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-        use datafusion_distributed::DistributedLeafExec;
-
-        use crate::gucs::InListPushdownMode;
-
-        use super::{LazyParallelMode, LazySortConfig, TopKSelectivity, plan_inlist_pushdown_mode};
-
-        let key_schema = || Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let make_scan = |lazy: bool| -> Arc<dyn ExecutionPlan> {
-            let scan = PgSearchScanPlan::new(
-                None,
-                key_schema(),
-                Arc::new(SearchQueryInput::All),
-                Vec::new(),
-                None,
-                0,
-                None,
-                1,
-                None,
-                None,
-            );
-            if lazy {
-                Arc::new(scan.with_lazy_sort(LazySortConfig {
-                    orderby_info: None,
-                    ordering: None,
-                    initial_window: 10.0,
-                    unpushed_join_selectivity: TopKSelectivity::ALL,
-                    parallel_mode: LazyParallelMode::WorkerPool,
-                    telemetry: None,
-                }))
-            } else {
-                Arc::new(scan)
-            }
-        };
-        let make_hash_join = |left: Arc<dyn ExecutionPlan>,
-                              right: Arc<dyn ExecutionPlan>|
-         -> Arc<dyn ExecutionPlan> {
-            let on_left: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
-                Arc::new(Column::new("id", 0));
-            let on_right: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
-                Arc::new(Column::new("id", 0));
-            Arc::new(
-                HashJoinExec::try_new(
-                    left,
-                    right,
-                    vec![(on_left, on_right)],
-                    None,
-                    &JoinType::Inner,
-                    None,
-                    PartitionMode::CollectLeft,
-                    datafusion::common::NullEquality::NullEqualsNothing,
-                    false,
-                )
-                .unwrap(),
-            )
-        };
-
-        let distributed_lazy_probe: Arc<dyn ExecutionPlan> = Arc::new(
-            DistributedLeafExec::try_new(make_scan(false), vec![make_scan(true)]).unwrap(),
-        );
-
-        let cases: [(&str, Arc<dyn ExecutionPlan>, InListPushdownMode); 7] = [
-            (
-                "unsorted_scan_only",
-                make_scan(false),
-                InListPushdownMode::Standard,
-            ),
-            (
-                "lazy_scan_without_join",
-                make_scan(true),
-                InListPushdownMode::Standard,
-            ),
-            (
-                "unsorted_hash_join",
-                make_hash_join(make_scan(false), make_scan(false)),
-                InListPushdownMode::Standard,
-            ),
-            (
-                "lazy_on_build_side_only",
-                make_hash_join(make_scan(true), make_scan(false)),
-                InListPushdownMode::Standard,
-            ),
-            (
-                "lazy_on_probe_side",
-                make_hash_join(make_scan(false), make_scan(true)),
-                InListPushdownMode::LazySortProbe,
-            ),
-            (
-                "distributed_leaf_lazy_probe",
-                make_hash_join(make_scan(false), distributed_lazy_probe),
-                InListPushdownMode::LazySortProbe,
-            ),
-            (
-                "nested_lazy_probe_under_outer_build",
-                make_hash_join(
-                    make_hash_join(make_scan(false), make_scan(true)),
-                    make_scan(false),
-                ),
-                InListPushdownMode::LazySortProbe,
-            ),
-        ];
-
-        for (name, plan, expected) in cases {
-            assert_eq!(plan_inlist_pushdown_mode(&plan), expected, "{name}");
-        }
     }
 }

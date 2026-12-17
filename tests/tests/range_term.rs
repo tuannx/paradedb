@@ -20,6 +20,7 @@ use rstest::*;
 use sqlx::PgConnection;
 use sqlx::postgres::types::PgRange;
 use sqlx::types::time::{Date, OffsetDateTime, PrimitiveDateTime};
+use std::collections::HashSet;
 use std::fmt::{Debug, Display};
 use std::ops::Bound;
 use strum::EnumIter;
@@ -68,7 +69,7 @@ const TARGET_TIMESTAMP_LOWER_BOUNDS: [PrimitiveDateTime; 2] =
     [datetime!(2019-01-01 0:00), datetime!(2019-01-10 0:00)];
 const TARGET_TIMESTAMP_UPPER_BOUNDS: [PrimitiveDateTime; 1] = [datetime!(2019-01-10 0:00)];
 const QUERY_TIMESTAMP_LOWER_BOUNDS: [PrimitiveDateTime; 7] = [
-    datetime!(2018-12-31 23:59:59),
+    datetime!(2018-12-01 0:00:00),
     datetime!(2018-12-31 23:59:59),
     datetime!(2019-01-01 0:00:00),
     datetime!(2019-01-01 0:00:01),
@@ -77,7 +78,7 @@ const QUERY_TIMESTAMP_LOWER_BOUNDS: [PrimitiveDateTime; 7] = [
     datetime!(2019-01-10 0:00:01),
 ];
 const QUERY_TIMESTAMP_UPPER_BOUNDS: [PrimitiveDateTime; 8] = [
-    datetime!(2018-12-31 23:59:59),
+    datetime!(2018-12-01 0:00:00),
     datetime!(2018-12-31 23:59:59),
     datetime!(2019-01-01 0:00:00),
     datetime!(2019-01-01 0:00:01),
@@ -460,6 +461,9 @@ fn execute_range_test<T>(
     // Insert null range value
     format!("INSERT INTO {table} ({field}) VALUES (NULL)").execute(conn);
 
+    // An unbounded side ignores its value, so many combinations give the same range.
+    let mut queried = HashSet::new();
+
     // Run all combinations of range queries
     for lower_bound_type in BoundType::iter() {
         for upper_bound_type in BoundType::iter() {
@@ -470,7 +474,7 @@ fn execute_range_test<T>(
                         end: upper_bound_type.to_bound(upper_bound.clone()),
                     };
 
-                    if lower_bound >= upper_bound {
+                    if lower_bound >= upper_bound || !queried.insert(range.to_string()) {
                         continue;
                     }
 
@@ -594,7 +598,7 @@ where
     format!(
         "
         SELECT delivery_id FROM {table}
-        WHERE delivery_id @@@ paradedb.range_term('{field}', '{range}'::{range_type}, 'Contains')
+        WHERE {field} @@@ pdb.range_term('{range}'::{range_type}, 'Contains')
         ORDER BY delivery_id"
     )
 }
@@ -803,7 +807,7 @@ where
     format!(
         "
         SELECT delivery_id FROM {table}
-        WHERE delivery_id @@@ paradedb.range_term('{field}', '{range}'::{range_type}, 'Within')
+        WHERE {field} @@@ pdb.range_term('{range}'::{range_type}, 'Within')
         ORDER BY delivery_id"
     )
 }
@@ -820,7 +824,7 @@ where
     format!(
         "
         SELECT delivery_id FROM {table}
-        WHERE delivery_id @@@ paradedb.range_term('{field}', '{range}'::{range_type}, 'Intersects')
+        WHERE {field} @@@ pdb.range_term('{range}'::{range_type}, 'Intersects')
         ORDER BY delivery_id"
     )
 }

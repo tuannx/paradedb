@@ -27,17 +27,20 @@ pub mod join_targetlist;
 pub mod pdb_agg;
 pub mod privdat;
 pub mod scan_state;
+mod vector_distinct;
 
 use crate::api::MvccVisibilityExt;
 use crate::gucs::WorkMem;
 use crate::postgres::customscan::orderby::validate_topk_compatibility;
-use crate::postgres::node::NodeExt;
+use crate::postgres::node::{MutateControl, NodeExt};
 use crate::postgres::search_operator_relations;
+use crate::scan::info::ScanMode;
 pub use planner::postgres::customscan::aggregatescan::{
     AggIndexInfo, AggregateType, CustomScanBuildError, CustomScanClause, GroupByClause,
     GroupingColumn, GroupingPushdownDeclineReason, TargetListEntry, aggregate_type, build, exec,
     explain, filterquery, groupby, json_rewrite, limit_offset, orderby, searchquery, targetlist,
 };
+use planner::postgres::customscan::vector_cost::VectorParallelInputs;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -66,6 +69,7 @@ use crate::PARAMETERIZED_SELECTIVITY;
 use crate::api::{MvccVisibility, SortDirection, agg_funcoid};
 use crate::gucs;
 use crate::postgres::customscan::joinscan::build::{JoinLevelExpr, RelNode};
+use crate::postgres::customscan::joinscan::vector_explain;
 
 use crate::aggregate::{AggregateRequest, NULL_SENTINEL_MAX, NULL_SENTINEL_MIN, execute_aggregate};
 use crate::customscan::aggregatescan::build::AggregateCSClause;
@@ -74,7 +78,8 @@ use crate::index::reader::index::SearchIndexManifest;
 use crate::postgres::ParallelScanArgs;
 use crate::postgres::PgSearchRelation;
 use crate::postgres::customscan::aggregatescan::datafusion_build::{
-    all_have_bm25_index, collect_join_agg_sources, extract_join_tree_from_parse, has_any_bm25_index,
+    all_have_paradedb_index, collect_join_agg_sources, extract_join_tree_from_parse,
+    has_any_paradedb_index,
 };
 use crate::postgres::customscan::aggregatescan::datafusion_exec::{
     build_join_aggregate_plan, create_aggregate_session_context,
@@ -109,6 +114,7 @@ use crate::postgres::customscan::exec::{
 use crate::postgres::customscan::explainer::{ExplainSegmentPruning, Explainer};
 use crate::postgres::customscan::joinscan::scan_state::{
     build_physical_plan, build_task_context, clone_task_context_with_config,
+    create_serial_execution_context,
 };
 use crate::postgres::customscan::projections::{
     PlaceholderColumns, create_placeholder_targetlist, placeholder_procid,
@@ -125,7 +131,7 @@ use crate::postgres::types::{TantivyValue, is_datetime_type};
 use crate::postgres::utils::{
     ExprContextGuard, add_vars_to_tlist, is_unnest_func, make_text_const,
 };
-use crate::postgres::{lookup_bm25_index, rel_get_bm25_index};
+use crate::postgres::{lookup_paradedb_index, rel_get_paradedb_index};
 use crate::query::SearchQueryInput;
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
@@ -403,7 +409,7 @@ enum AggregatePathDecline {
 
 /// Specific reason a `Warn` decline was raised.
 enum AggregateDeclineReason {
-    NotAllBm25,
+    NotAllParadeDb,
     JoinPredicate(datafusion_build::PathPredicateDeclineReason),
     DistinctOn,
     NondeterministicCollation,
@@ -431,7 +437,7 @@ impl RequiredPdbFunc {
 impl AggregateDeclineReason {
     fn detail(&self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::NotAllBm25 => "all tables in the join must have ParadeDB indexes".into(),
+            Self::NotAllParadeDb => "all tables in the join must have ParadeDB indexes".into(),
             Self::JoinPredicate(reason) => reason.detail().into(),
             Self::DistinctOn => "DISTINCT ON is not supported".into(),
             Self::NondeterministicCollation => {
@@ -766,6 +772,10 @@ impl CustomScan for AggregateScan {
                             // rejects DATE(timestamptz) and non-bare timestamp expressions.
                             || (!has_paradedb_agg && builder.args().has_date_group())
                             || groupby::has_ungrouped_column(builder.args())
+                            // The Tantivy backend writes only the key into its slot, so it
+                            // cannot return a cast of the key. Its own check still declines
+                            // a cast that this routing misses.
+                            || groupby::has_undecodable_key_cast(builder.args())
                     };
                 let use_datafusion = use_datafusion && (!has_paradedb_agg || pdb_route.is_some());
                 if use_datafusion {
@@ -788,6 +798,33 @@ impl CustomScan for AggregateScan {
                 Self::build_datafusion_aggregate_path(builder, required_pdb_func, shape, None)
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn visit_plan_queries(
+        private_data: &Self::PrivateData,
+        visit: &mut impl FnMut(pg_sys::Oid, &crate::query::SearchQueryInput),
+    ) {
+        match private_data {
+            PrivateData::Tantivy {
+                indexrelid,
+                aggregate_clause,
+                ..
+            } => {
+                let index_rel = PgSearchRelation::open(*indexrelid);
+                let heaprelid = index_rel
+                    .heap_relation()
+                    .map(|relation| relation.oid())
+                    .unwrap_or(*indexrelid);
+                aggregate_clause.visit_queries(&mut |query| visit(heaprelid, query));
+            }
+            PrivateData::DataFusion { plan, .. } => {
+                for source in plan.sources() {
+                    for query in source.scan_info.mode.queries() {
+                        visit(source.scan_info.heaprelid, query);
+                    }
+                }
+            }
         }
     }
 
@@ -850,6 +887,20 @@ impl CustomScan for AggregateScan {
 
                 let best_path = builder.args().best_path;
                 let root = builder.args().root;
+
+                if let PrivateData::DataFusion {
+                    plan,
+                    vector_parallel_inputs,
+                    ..
+                } = builder.custom_private_mut()
+                    && parallel_mode_ok
+                    && plan.is_standalone_vector_distinct()
+                    && let RelNode::Scan(source) = plan
+                    && let ScanMode::Standard { query } = &source.scan_info.mode
+                {
+                    *vector_parallel_inputs =
+                        VectorParallelInputs::for_scan(&source.scan_info, query).map(Box::new);
+                }
 
                 unsafe {
                     if parallel_mode_ok && !(*root).glob.is_null() {
@@ -955,6 +1006,7 @@ impl CustomScan for AggregateScan {
                 topk,
                 having_filter,
                 parallel_mode_ok,
+                vector_parallel_inputs,
                 ..
             } => {
                 let (custom_exprs, custom_scan_tlist) = unsafe {
@@ -972,6 +1024,7 @@ impl CustomScan for AggregateScan {
                     runtime_context: None,
                     runtime: None,
                     physical_plan: None,
+                    physical_task_ctx: None,
                     stream: None,
                     current_batch: None,
                     batch_row_idx: 0,
@@ -981,6 +1034,7 @@ impl CustomScan for AggregateScan {
                     pdb_root_having: None,
                     pdb_agg_json: None,
                     mpp: MppLifecycle::from_plan(parallel_mode_ok),
+                    vector_parallel_inputs,
                     launch_timing: None,
                     spilled: Arc::new(AtomicBool::new(false)),
                 };
@@ -1244,8 +1298,10 @@ impl CustomScan for AggregateScan {
 
             // Create a reusable tuple slot for aggregate results
             // This avoids per-row MakeTupleTableSlot calls which leak memory
-            let scan_slot =
-                pg_sys::MakeTupleTableSlot((*planstate).ps_ResultTupleDesc, &pg_sys::TTSOpsVirtual);
+            let scan_slot = crate::postgres::utils::make_tuple_table_slot(
+                (*planstate).ps_ResultTupleDesc,
+                &pg_sys::TTSOpsVirtual,
+            );
             state.custom_state_mut().scan_slot = Some(scan_slot);
 
             // Set up the projection for wrapped aggregate expressions.
@@ -1367,6 +1423,7 @@ impl AggregateScan {
             &mut df_state.stream,
             &mut df_state.current_batch,
             &mut df_state.physical_plan,
+            &mut df_state.physical_task_ctx,
             &mut df_state.runtime,
             &mut df_state.mpp,
             &df_state.spilled,
@@ -1412,6 +1469,7 @@ impl AggregateScan {
         state: &mut CustomScanStateWrapper<Self>,
         budget: MppBudget,
         physical: &Arc<dyn ExecutionPlan>,
+        runtime: &PgTokioRuntime,
     ) -> Option<crate::postgres::customscan::mpp::glue::MppLeaderState> {
         // Manifests were pinned at exec; `ensure` is idempotent.
         Self::ensure_source_manifests(state);
@@ -1433,7 +1491,7 @@ impl AggregateScan {
         });
         let groups = max_source_idx.map_or(1, |m| m / manifests.len() + 1);
         let all_sources: Vec<SegmentView> = (0..groups * manifests.len())
-            .map(|i| manifests[i % manifests.len()].segment_view())
+            .map(|i| manifests[i % manifests.len()].segment_view_for_parallel_workers())
             .collect();
         let args = ParallelScanArgs {
             all_sources,
@@ -1446,6 +1504,7 @@ impl AggregateScan {
                 budget,
                 physical,
                 args,
+                runtime.shutdown_handle(),
             )
         }
     }
@@ -1523,6 +1582,7 @@ impl AggregateScan {
             };
             get_plan_with_merged_metrics(
                 &plan,
+                df_state.physical_task_ctx.as_ref(),
                 df_state.mpp.is_active(),
                 df_state.runtime.is_some(),
                 explainer,
@@ -1558,21 +1618,22 @@ impl AggregateScan {
                     build_physical_plan(ctx, built.logical).await
                 })
             };
-            let plan_result =
-                if let Some(budget) = mpp_budget(df_state.mpp.is_eligible(), &df_state.plan) {
-                    // EXPLAIN-time: skip the DSM gRPC channel resolver install (no execution).
-                    // Plan against the cap first; fall back to serial when launch would not run (#5784).
-                    match build_with(&Self::build_mpp_plan_context(
-                        budget,
-                        MppMetricsCollection::Disabled,
-                    )) {
-                        Ok(mpp_plan) if mpp_plan_has_data_parallelism(&mpp_plan) => Ok(mpp_plan),
-                        Ok(_) => build_with(&create_aggregate_session_context()),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    build_with(&create_aggregate_session_context())
-                };
+            let budget = mpp_budget(df_state.mpp.is_eligible(), &df_state.plan)
+                .filter(|budget| df_state.vector_allows_mpp(budget));
+            let plan_result = if let Some(budget) = budget {
+                // EXPLAIN-time: skip the DSM gRPC channel resolver install (no execution).
+                // Plan against the cap first; fall back to serial when launch would not run (#5784).
+                match build_with(&Self::build_mpp_plan_context(
+                    budget,
+                    MppMetricsCollection::Disabled,
+                )) {
+                    Ok(mpp_plan) if mpp_plan_has_data_parallelism(&mpp_plan) => Ok(mpp_plan),
+                    Ok(_) => build_with(&create_aggregate_session_context()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                build_with(&create_aggregate_session_context())
+            };
             match plan_result {
                 Ok(p) => p,
                 Err(e) => {
@@ -1585,6 +1646,9 @@ impl AggregateScan {
             }
         };
 
+        if explainer.is_analyze() {
+            vector_explain::explain_vector_tables(&plan, explainer);
+        }
         explain_physical_plan(&plan, explainer);
     }
 
@@ -1621,11 +1685,11 @@ impl AggregateScan {
         };
 
         let (_table, index) = if has_paradedb_agg {
-            lookup_bm25_index(heap_relid).unwrap_or_report(|| {
+            lookup_paradedb_index(heap_relid).unwrap_or_report(|| {
                 "Cannot execute pdb.agg: table must have a ParadeDB index".to_string()
             })
         } else {
-            let Some(found) = rel_get_bm25_index(heap_relid) else {
+            let Some(found) = rel_get_paradedb_index(heap_relid) else {
                 return Vec::new();
             };
             found
@@ -1795,7 +1859,7 @@ impl AggregateScan {
         if sources.is_empty() {
             return Err(AggregatePathDecline::Quiet);
         }
-        if !has_any_bm25_index(&sources) {
+        if !has_any_paradedb_index(&sources) {
             return Err(AggregatePathDecline::Quiet);
         }
 
@@ -1881,8 +1945,8 @@ impl AggregateScan {
         }
 
         // All tables must have ParadeDB indexes (DataFusion scans all via PgSearchTableProvider).
-        if !all_have_bm25_index(&sources) {
-            return Err(warn(AggregateDeclineReason::NotAllBm25));
+        if !all_have_paradedb_index(&sources) {
+            return Err(warn(AggregateDeclineReason::NotAllParadeDb));
         }
 
         let path_info = match datafusion_build::check_join_path_predicates(
@@ -1922,11 +1986,38 @@ impl AggregateScan {
             return Err(AggregatePathDecline::Quiet);
         }
 
-        // Extract aggregate target list (GROUP BY + aggregates)
-        let extracted_target = unsafe {
-            extract_aggregate_targetlist(builder.args(), &sources, &plan, shape, pdb_route)
-        }
-        .map_err(|e| warn(AggregateDeclineReason::Other(e)))?;
+        // Extract aggregate target list (GROUP BY + aggregates). The distinct vector pushdown takes
+        // one query shape; every other query is extracted without it.
+        let pushed = if pdb_route.is_none() {
+            unsafe {
+                vector_distinct::plan_pushdown(
+                    builder.args(),
+                    &sources,
+                    &plan,
+                    shape,
+                    &multi_table_clauses,
+                )
+            }
+        } else {
+            None
+        };
+        let (extracted_target, distinct_key) = match pushed {
+            Some((extracted_target, key)) => (extracted_target, Some(key)),
+            None => {
+                let extracted_target = unsafe {
+                    extract_aggregate_targetlist(
+                        builder.args(),
+                        &sources,
+                        &plan,
+                        shape,
+                        pdb_route,
+                        false,
+                    )
+                }
+                .map_err(|e| warn(AggregateDeclineReason::Other(e)))?;
+                (extracted_target, None)
+            }
+        };
         let targetlist = extracted_target.targetlist();
 
         let mut predicates = plan.search_predicates();
@@ -2008,6 +2099,10 @@ impl AggregateScan {
             }
         };
 
+        if let Some(key) = distinct_key {
+            vector_distinct::attach_distinct_key(&mut plan, &extracted_target, key);
+        }
+
         // MPP launches its own background workers from `exec_custom_scan` through the builder, so the
         // path stays serial to PG. Marking it parallel-aware would make PG plan a Gather over it and
         // spawn a redundant second worker set whose serial aggregates duplicate the result.
@@ -2048,6 +2143,7 @@ impl AggregateScan {
             multi_table_clause_count,
             having_filter,
             parallel_mode_ok,
+            vector_parallel_inputs: None,
         });
         // The scan returns its rows in ORDER BY order, so Postgres can put its
         // Limit straight on top instead of sorting the K rows again.
@@ -2263,6 +2359,7 @@ impl AggregateScan {
             // entering `PgTokioRuntime::block_on` (#7593): `block_on` holds `HeldInterrupts`
             // (breaking parallel InitPlan DSM allocation) and installs a Tokio runtime context
             // (panicking if an InitPlan itself calls `block_on`).
+            let estate = state.csstate.ss.ps.state;
             let df_state = state
                 .custom_state_mut()
                 .datafusion_state
@@ -2270,6 +2367,15 @@ impl AggregateScan {
                 .expect("DataFusion state must be initialized");
             let runtime_context = df_state.runtime_context;
             df_state.prepare_query_for_execution(ps, runtime_context);
+            let mut vector_ordered = false;
+            for source in df_state.plan.sources_mut() {
+                if let Some(order_by) = &mut source.scan_info.vector_order_by {
+                    vector_ordered = true;
+                    // SAFETY: `estate` and `ps` are this scan's live executor state, and the
+                    // query vector's `Param` or expression was planned against them.
+                    unsafe { order_by.resolve_query_vector(estate, ps) };
+                }
+            }
 
             let runtime = PgTokioRuntime::new()
                 .unwrap_or_else(|e| pgrx::error!("Failed to create tokio runtime: {}", e));
@@ -2277,7 +2383,6 @@ impl AggregateScan {
             // Evaluate MPP eligibility once here on first tuple pull (`ExecutePlan` has now set
             // `estate->es_use_parallel_mode`, which is still `false` during `ExecutorStart` and
             // remains `false` for partial portal fetches, cursors, and PL/pgSQL `FOR` loops).
-            let estate = state.csstate.ss.ps.state;
             let mpp_budget = {
                 let df_state = state
                     .custom_state()
@@ -2285,6 +2390,7 @@ impl AggregateScan {
                     .as_ref()
                     .expect("DataFusion state must be initialized");
                 unsafe { exec_mpp_budget(estate, df_state.mpp.is_eligible(), &df_state.plan) }
+                    .filter(|budget| df_state.vector_allows_mpp(budget))
             };
 
             // On an MPP attempt, layer the distributed planner over the aggregate
@@ -2294,10 +2400,12 @@ impl AggregateScan {
             // are committed.
             let is_mpp = mpp_budget.is_some();
             let mpp_metrics = MppMetricsCollection::from_instrument(state.csstate.ss.ps.instrument);
+            // EXPLAIN ANALYZE of a vector-ordered source reports its scan's vector search counters.
+            let collect_vector_metrics = vector_ordered && mpp_metrics.is_enabled();
             let plan_ctx = if let Some(budget) = mpp_budget {
                 Self::build_mpp_plan_context(budget, mpp_metrics)
             } else {
-                create_aggregate_session_context()
+                create_serial_execution_context(collect_vector_metrics)
             };
 
             // Lock before pinning the manifests.
@@ -2347,7 +2455,7 @@ impl AggregateScan {
             // remain and the `DistributedExec` shape has no mesh to read from, so replan serially
             // below.
             let leader = if let Some(budget) = mpp_budget {
-                Self::launch_mpp(state, budget, &physical_plan)
+                Self::launch_mpp(state, budget, &physical_plan, &runtime)
             } else {
                 None
             };
@@ -2375,7 +2483,7 @@ impl AggregateScan {
                     }
                     None => {
                         df_state.mpp = MppLifecycle::Disabled;
-                        let serial_ctx = create_aggregate_session_context();
+                        let serial_ctx = create_serial_execution_context(collect_vector_metrics);
                         let plan = Self::build_agg_physical_plan(
                             df_state,
                             &runtime,
@@ -2413,6 +2521,7 @@ impl AggregateScan {
                 ));
                 Arc::new(clone_task_context_with_config(&task_ctx, cfg))
             };
+            df_state.physical_task_ctx = Some(Arc::clone(&task_ctx));
             let stream = {
                 let _guard = runtime.enter();
                 match physical_plan.execute(0, task_ctx) {
@@ -3099,63 +3208,28 @@ unsafe fn detect_join_aggregate_topk(
     }))
 }
 
-/// Replace any T_Aggref expressions in the target list with T_FuncExpr placeholders
-/// This is called at plan time or at executor startup to avoid "Aggref found in non-Agg plan node" errors
-/// Uses expression_tree_mutator to handle nested Aggrefs (e.g., COALESCE(COUNT(*), 0))
-///
-/// The new target list lives in the memory context of the one it replaces. PostgreSQL
-/// can cache a plan and run it again (a prepared statement, or a statement in a
-/// function), so the plan can outlive the execution that calls this. The next
-/// execution finds no Aggref and changes nothing, so a plan keeps one old list
-/// and no more.
 unsafe fn replace_aggrefs_in_target_list(plan: *mut pg_sys::Plan) {
-    use pgrx::pg_guard;
-
     if (*plan).targetlist.is_null() {
         return;
     }
 
-    // Mutator function to replace Aggref nodes with placeholder FuncExpr
-    #[pg_guard]
-    unsafe extern "C-unwind" fn aggref_mutator(
-        node: *mut pg_sys::Node,
-        context: *mut core::ffi::c_void,
-    ) -> *mut pg_sys::Node {
-        if node.is_null() {
-            return std::ptr::null_mut();
+    let replace_aggregate = |node: *mut pg_sys::Node| {
+        if let Some(aggref) = crate::nodecast!(Aggref, node) {
+            return MutateControl::Replace(make_placeholder_func_expr(aggref).cast());
         }
-
-        // If this is an Aggref, replace it with a placeholder FuncExpr
-        if (*node).type_ == pg_sys::NodeTag::T_Aggref {
-            let aggref = node as *mut pg_sys::Aggref;
-            return make_placeholder_func_expr(aggref) as *mut pg_sys::Node;
-        }
-
-        // If this is an UNNEST FuncExpr, replace it with a placeholder FuncExpr of its result type.
-        // This is safe because AggregateScan handles the unnesting via Tantivy's terms aggregation.
-        if (*node).type_ == pg_sys::NodeTag::T_FuncExpr {
-            let func_expr = node as *mut pg_sys::FuncExpr;
-            if is_unnest_func((*func_expr).funcid) {
-                return make_placeholder_func_expr_internal(
-                    (*func_expr).funcresulttype,
-                    (*func_expr).inputcollid,
-                    (*func_expr).location,
-                    "UNNEST",
-                ) as *mut pg_sys::Node;
-            }
-        }
-
-        // For all other nodes, use the standard mutator to walk children
-        #[cfg(not(any(feature = "pg16", feature = "pg17", feature = "pg18")))]
+        if let Some(func_expr) = crate::nodecast!(FuncExpr, node)
+            && is_unnest_func((*func_expr).funcid)
         {
-            pg_sys::expression_tree_mutator(node, Some(aggref_mutator), context)
+            let placeholder = make_placeholder_func_expr_internal(
+                (*func_expr).funcresulttype,
+                (*func_expr).inputcollid,
+                (*func_expr).location,
+                "UNNEST",
+            );
+            return MutateControl::Replace(placeholder.cast());
         }
-
-        #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
-        {
-            pg_sys::expression_tree_mutator_impl(node, Some(aggref_mutator), context)
-        }
-    }
+        MutateControl::Continue
+    };
 
     let targetlist = PgList::<pg_sys::TargetEntry>::from_pg((*plan).targetlist);
 
@@ -3170,7 +3244,7 @@ unsafe fn replace_aggrefs_in_target_list(plan: *mut pg_sys::Plan) {
         return;
     }
 
-    // Build a new target list with Aggrefs replaced by placeholders and UNNEST stripped
+    // A cached plan can execute again after the executor's memory context is gone.
     let mut plan_context = PgMemoryContexts::of((*plan).targetlist.cast())
         .expect("the target list should be in a memory context");
     (*plan).targetlist = plan_context.switch_to(|_| {
@@ -3178,9 +3252,7 @@ unsafe fn replace_aggrefs_in_target_list(plan: *mut pg_sys::Plan) {
         for te in targetlist.iter_ptr() {
             let new_te = pg_sys::flatCopyTargetEntry(te);
 
-            // Use the mutator to replace any Aggref or UNNEST nodes in the expression
-            let new_expr = aggref_mutator((*te).expr as *mut pg_sys::Node, std::ptr::null_mut());
-            (*new_te).expr = new_expr as *mut pg_sys::Expr;
+            (*new_te).expr = (*te).expr.mutate(replace_aggregate).cast();
 
             new_targetlist = pg_sys::lappend(new_targetlist, new_te.cast());
         }

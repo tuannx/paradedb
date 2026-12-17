@@ -280,9 +280,9 @@ await dbContext
 ## Vector Search
 
 <Note>
-  Native vector search support for ParadeDB requires version `0.25.0` or above.
-  We strongly recommend `0.27.0` or later for substantial vector search
-  improvements.
+  We recommend **`0.28.0`** or later for substantial improvements to vector
+  search. Vector search works best on mostly static datasets while we develop
+  incremental index maintenance.
 </Note>
 
 The `mock_items` table also contains an `embedding` column. Let's execute the same query above, but order results by vector similarity
@@ -390,7 +390,7 @@ Because `embedding` is part of the same index as `description` and `rating`, the
 
 ## Top K Ordering
 
-In addition to BM25 and vector similarity, ParadeDB is also optimized for quickly sorting by an arbitrary field, also known as a [Top K](/reference/full-text/top-k) query.
+In addition to BM25 and vector similarity, ParadeDB is also optimized for quickly sorting by an arbitrary field, also known as a [Top K](/reference/filtering-and-sorting/top-k) query.
 In SQL, this means queries that contain an `ORDER BY <field>...LIMIT`:
 
 <CodeGroup>

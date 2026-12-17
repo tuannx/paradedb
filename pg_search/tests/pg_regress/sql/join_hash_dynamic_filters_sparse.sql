@@ -89,9 +89,9 @@ FROM generate_series(1, 30000) AS i;
 --   Q3 (∩ t2_c): ∩ [800, 1899] = [800, 1100]
 -- LIMIT 10 (with ORDER BY t1.id) yields a deterministic top-50 from
 -- each.
--- t2_X tables also have BM25 indexes so the ParadeDB JoinScan custom
+-- t2_X tables also have ParadeDB indexes so the ParadeDB JoinScan custom
 -- scan can engage on both sides of the join. (The Join Scan refuses to
--- engage if either side isn't BM25-indexed; without it the planner falls
+-- engage if either side isn't ParadeDB-indexed; without it the planner falls
 -- back to vanilla Hash Join which doesn't run the dynamic-filter
 -- pushdown machinery.)
 CREATE TABLE t2_a (id INTEGER PRIMARY KEY, fk BIGINT, body TEXT) WITH (autovacuum_enabled = false);
@@ -109,7 +109,7 @@ INSERT INTO t2_c
 SELECT i, (i * 4099 % 100000)::bigint, 'doc ' || i::text
 FROM generate_series(800, 1899) AS i;
 
--- BM25 index on t1: id is the integer key, body is the text-searched
+-- ParadeDB index on t1: id is the integer key, body is the text-searched
 -- column, fk_a/fk_b/fk_c are fast numeric fields, segment is sorted ASC
 -- by fk_a. Only fk_a is gallop-eligible; fk_b and fk_c land on the
 -- linear-scan TermSetDocSet path (with smart-seek for forward-cursor
@@ -132,8 +132,8 @@ ANALYZE t2_c;
 -- Q1: single-column filter (fk_a, the sorted/gallop-eligible column)
 -- ===========================================================================
 
--- Block A: confirm pushdown shape. Look for `dynamic_filters=1,
--- dynamic_filter_pushdown=<strategy>` on the inner PgSearchScan; the
+-- Block A: confirm pushdown shape. Look for a single filter in
+-- `dynamic_filters=[...]` and `dynamic_filter_pushdown=<strategy>` on the inner PgSearchScan; the
 -- strategy value is captured but not asserted on (last-writer-wins; Q1 has
 -- only one filter so the value is whatever fk_a's dispatch produced).
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF)

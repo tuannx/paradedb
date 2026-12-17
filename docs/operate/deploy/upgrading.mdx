@@ -8,13 +8,7 @@ canonical: https://www.paradedb.com/docs/operate/deploy/upgrading
 
 ParadeDB ships its functionality packaged as a Postgres extension, `pg_search`. To upgrade, first install the new extension binary, then update the extension in the Postgres catalog.
 
-<Note>
-  ParadeDB uses `pgvector`'s vector types for [native vector
-  search](/reference/vector/overview). This extension is not managed by
-  ParadeDB. Please refer to the [pgvector
-  documentation](https://github.com/pgvector/pgvector?tab=readme-ov-file#upgrading)
-  for instructions on how to upgrade it.
-</Note>
+If you see warnings about deprecated SQL after upgrading, see [Migrating from the V1 API](/operate/deploy/migrate-v1).
 
 ## Getting the Current Version
 
@@ -24,21 +18,27 @@ To inspect the current version of the extension, run the following command.
 SELECT extversion FROM pg_extension WHERE extname = 'pg_search';
 ```
 
-Verify that it matches `paradedb.version_info()`:
+Verify that it matches `pdb.version_info()`:
 
 ```sql
-SELECT * FROM paradedb.version_info();
+SELECT * FROM pdb.version_info();
 ```
 
-The reason that there are two statements is because `paradedb.version_info()` is the actual version of the `pg_search` binary that is installed,
+<Note>
+  If `extversion` is `0.28.0` or older, call `paradedb.version_info()` instead.
+  `pdb.version_info()` exists only after `ALTER EXTENSION pg_search UPDATE` to a
+  newer version.
+</Note>
+
+The reason that there are two statements is because `pdb.version_info()` is the actual version of the `pg_search` binary that is installed,
 whereas `pg_extension` is what Postgres' catalog thinks the version of the extension is.
 
-If `paradedb.version_info()` is greater than `pg_extension`, it means that `ALTER EXTENSION` was not run after the previous upgrade, and that the SQL upgrade scripts were not applied.
-If `pg_extension` is greater than `paradedb.version_info()`, it means that the extension didn't fully upgrade, and that Postgres needs to be restarted.
+If `pdb.version_info()` is greater than `pg_extension`, it means that `ALTER EXTENSION` was not run after the previous upgrade, and that the SQL upgrade scripts were not applied.
+If `pg_extension` is greater than `pdb.version_info()`, it means that the extension didn't fully upgrade, and that Postgres needs to be restarted.
 
 ## Getting the Latest Version
 
-The latest version of `pg_search` is `0.27.0`. The list of available `pg_search` versions can be found on our [GitHub releases page](https://github.com/paradedb/paradedb/releases).
+The latest version of `pg_search` is `0.28.1`. The list of available `pg_search` versions can be found on our [GitHub releases page](https://github.com/paradedb/paradedb/releases).
 
 ## Upgrading the ParadeDB Binary
 
@@ -88,7 +88,7 @@ To upgrade the ParadeDB Docker image while preserving your data volume:
 2. Run the following command to pull a specific version of the Docker image. You can find the full list of available tags on [Docker Hub](https://hub.docker.com/r/paradedb/paradedb/tags).
 
 ```bash
-docker pull paradedb/paradedb:0.27.0
+docker pull paradedb/paradedb:0.28.1
 ```
 
 3. Start the new ParadeDB Docker image via `docker run paradedb`.
@@ -110,7 +110,7 @@ To upgrade the extension running in a self-managed Postgres:
 After the ParadeDB binary has been upgraded, connect to it and run the following command in all databases that `pg_search` is installed in. This step is required regardless of the environment that ParadeDB is installed in.
 
 ```sql
-ALTER EXTENSION pg_search UPDATE TO '0.27.0';
+ALTER EXTENSION pg_search UPDATE TO '0.28.1';
 ```
 
 ## Verifying the Upgrade
@@ -119,7 +119,18 @@ After upgrading the extension and restarting Postgres, verify that the version n
 
 ```sql
 SELECT extversion FROM pg_extension WHERE extname = 'pg_search';
-SELECT * FROM paradedb.version_info();
+SELECT * FROM pdb.version_info();
 ```
 
 If the two versions do not match, restart Postgres and try again.
+
+## Vector Indexes After an Upgrade
+
+The storage format of vectors inside a ParadeDB index can change between releases. An index written in a format the installed release does not read is not converted in place. Queries that order by vector distance fail until the index is rebuilt:
+
+```csv
+ERROR:  index "search_idx" has an unsupported vector storage format: ...
+HINT:  Rebuild index "search_idx" with REINDEX.
+```
+
+Run `REINDEX` on each index named by the error. See [When to Rebuild](/operate/performance-tuning/vector-indexes#when-to-rebuild).

@@ -1,4 +1,4 @@
--- Tests for ORDER BY queries over BM25 indexes built with a sort_by option:
+-- Tests for ORDER BY queries over ParadeDB indexes built with a sort_by option:
 -- pathkey matching, data types, edge cases, parallel execution, execution methods.
 -- ORDER BY is enforced by an explicit sort; the columnar sorted-scan path has been removed.
 --
@@ -745,7 +745,7 @@ ANALYZE parallel_sorted_test;
 SELECT
     'Segment count' as info,
     count(*) as value
-FROM paradedb.index_info('parallel_sorted_test_idx');
+FROM pdb.index_info('parallel_sorted_test_idx');
 
 \echo 'Test 14.2: Parallel sorted scan should use Gather Merge (not plain Gather)'
 SET paradedb.min_rows_per_worker = 0;
@@ -838,7 +838,7 @@ FROM generate_series(1, 100) AS i;
 SELECT
     'Segment count' as info,
     count(*) as value
-FROM paradedb.index_info('lazy_checkout_test_idx');
+FROM pdb.index_info('lazy_checkout_test_idx');
 
 \echo 'Test 15.2: Multi-segment sorted scan results'
 SELECT id, priority FROM lazy_checkout_test

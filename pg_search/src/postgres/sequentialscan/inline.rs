@@ -21,6 +21,7 @@ use crate::api::version::Version;
 use crate::api::{HashMap, HashSet};
 use crate::index::mvcc::MvccSatisfies;
 use crate::index::reader::index::SearchIndexReader;
+use crate::postgres::catalog::lookup_internal_function;
 use crate::postgres::composite::CompositeSlotValues;
 use crate::postgres::heap::ExpressionState;
 use crate::postgres::node::NodeExt;
@@ -29,9 +30,9 @@ use crate::postgres::utils::{resolve_field_value, row_to_search_document};
 use crate::postgres::var::{find_var_relation, system_column_var};
 use crate::query::SearchQueryInput;
 use crate::schema::{CategorizedFieldData, FieldSource, SearchField, SearchIndexSchemaQueryExt};
-use pgrx::{IntoDatum, PgBox, PgList, PgTupleDesc, direct_function_call, pg_sys};
+use pgrx::{PgBox, PgList, PgTupleDesc, pg_sys};
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tantivy::directory::{ManagedDirectory, RamDirectory};
 use tantivy::index::SegmentReader;
 use tantivy::indexer::{AddOperation, SegmentWriter};
@@ -71,11 +72,11 @@ impl MaybeInlineRow {
         };
 
         let whole_row = pg_sys::makeWholeRowVar(rte, (*base_var).varno, 0, false);
-        #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+        #[cfg(not(feature = "pg15"))]
         {
             (*whole_row).varnullingrels = pg_sys::bms_copy((*base_var).varnullingrels);
         }
-        #[cfg(feature = "pg18")]
+        #[cfg(not(any(feature = "pg15", feature = "pg16", feature = "pg17")))]
         {
             (*whole_row).varreturningtype = (*base_var).varreturningtype;
         }
@@ -221,14 +222,14 @@ impl MaybeInlineRow {
         let predicate = pg_sys::RelationGetIndexPredicate(indexrel.as_ptr());
         if !predicate.is_null() {
             pg_sys::ChangeVarNodes(predicate.cast(), 1, (*base_var).varno, 0);
-            #[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+            #[cfg(not(feature = "pg15"))]
             let predicate = pg_sys::add_nulling_relids(
                 predicate.cast(),
                 std::ptr::null_mut(),
                 (*base_var).varnullingrels,
             )
             .cast::<pg_sys::List>();
-            #[cfg(feature = "pg18")]
+            #[cfg(not(any(feature = "pg15", feature = "pg16", feature = "pg17")))]
             for var in predicate.collect_nodes::<pg_sys::Var>() {
                 (*var).varreturningtype = (*base_var).varreturningtype;
             }
@@ -301,6 +302,7 @@ pub(super) struct RowMatcher {
     empty_index: Index,
     ctid_field: Field,
     slot: *mut pg_sys::TupleTableSlot,
+    slot_owner: crate::postgres::resowner::ResourceOwnerStamp,
     expression_state: ExpressionState,
     required_expressions: HashSet<usize>,
     categorized_fields: Vec<(SearchField, CategorizedFieldData)>,
@@ -377,20 +379,21 @@ impl RowMatcher {
         let tuple_desc = pg_sys::CreateTupleDescCopy(heap_relation.rd_att);
         for attribute in 0..(*tuple_desc).natts as usize {
             if !required_attributes.contains(&attribute) {
-                #[cfg(not(feature = "pg18"))]
+                #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
                 {
                     (*tuple_desc)
                         .attrs
                         .as_mut_slice((*tuple_desc).natts as usize)[attribute]
                         .attisdropped = true;
                 }
-                #[cfg(feature = "pg18")]
+                #[cfg(not(any(feature = "pg15", feature = "pg16", feature = "pg17")))]
                 {
                     (*pg_sys::TupleDescAttr(tuple_desc, attribute as _)).attisdropped = true;
                     pg_sys::populate_compact_attribute(tuple_desc, attribute as _);
                 }
             }
         }
+        let slot_owner = crate::postgres::resowner::ResourceOwnerStamp::current();
         let slot = pg_sys::MakeSingleTupleTableSlot(tuple_desc, &pg_sys::TTSOpsVirtual);
 
         Self {
@@ -409,6 +412,7 @@ impl RowMatcher {
             ctid_field: schema.ctid_field(),
             _index_relation_guard: index_relation,
             slot,
+            slot_owner,
         }
     }
 
@@ -515,31 +519,20 @@ impl RowMatcher {
 }
 
 crate::impl_safe_drop!(RowMatcher, |self| {
-    unsafe {
-        if crate::postgres::utils::IsTransactionState() {
-            pg_sys::ExecDropSingleTupleTableSlot(self.slot);
-        }
-    }
+    let slot = self.slot;
+    self.slot_owner.run_if_live(|| unsafe {
+        pg_sys::ExecDropSingleTupleTableSlot(slot);
+    });
 });
 
 fn ctid_is_valid_procoid() -> pg_sys::Oid {
-    static CACHE: OnceLock<pg_sys::Oid> = OnceLock::new();
-    *CACHE.get_or_init(|| unsafe {
-        direct_function_call::<pg_sys::Oid>(
-            pg_sys::regprocedurein,
-            &[c"paradedb.ctid_is_valid(tid)".into_datum()],
-        )
-        .expect("the `paradedb.ctid_is_valid(tid)` function should exist")
-    })
+    lookup_internal_function("ctid_is_valid(tid)")
+        .expect("the `pdb.ctid_is_valid(tid)` function should exist")
+        .1
 }
 
 fn xmin_is_visible_procoid() -> pg_sys::Oid {
-    static CACHE: OnceLock<pg_sys::Oid> = OnceLock::new();
-    *CACHE.get_or_init(|| unsafe {
-        direct_function_call::<pg_sys::Oid>(
-            pg_sys::regprocedurein,
-            &[c"paradedb.xmin_is_visible(xid, oid, tid)".into_datum()],
-        )
-        .expect("the `paradedb.xmin_is_visible(xid, oid, tid)` function should exist")
-    })
+    lookup_internal_function("xmin_is_visible(xid, oid, tid)")
+        .expect("the `pdb.xmin_is_visible(xid, oid, tid)` function should exist")
+        .1
 }

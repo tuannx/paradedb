@@ -25,7 +25,7 @@ use tests::fixtures::*;
 #[rstest]
 fn mvcc_heap_filter(mut conn: PgConnection) {
     r#"
-        CALL paradedb.create_paradedb_test_table(table_name => 'heap_and_clauses_table', schema_name => 'public');
+        CALL pdb.create_paradedb_test_table(table_name => 'heap_and_clauses_table', schema_name => 'public');
 
         CREATE INDEX heap_and_clauses_idx ON heap_and_clauses_table
         USING paradedb (id, description);
@@ -36,7 +36,7 @@ fn mvcc_heap_filter(mut conn: PgConnection) {
         let results: Vec<(i32, String)> = r#"
             SELECT id, description
             FROM heap_and_clauses_table
-            WHERE id @@@ paradedb.match('description', 'Sleek running', conjunction_mode := true)
+            WHERE description &&& 'Sleek running'
             AND description ILIKE 'Sleek running shoes'
             ORDER BY id;
         "#
@@ -55,7 +55,7 @@ fn mvcc_heap_filter(mut conn: PgConnection) {
 #[rstest]
 fn mvcc_snippet(mut conn: PgConnection) {
     r#"
-        CALL paradedb.create_paradedb_test_table(table_name => 'mock_items', schema_name => 'public');
+        CALL pdb.create_paradedb_test_table(table_name => 'mock_items', schema_name => 'public');
         
         CREATE INDEX mock_items_idx ON mock_items
         USING paradedb (id, description);
@@ -88,18 +88,64 @@ fn mvcc_snippet(mut conn: PgConnection) {
 }
 
 #[rstest]
+fn read_only_scan_sets_visibility_map(mut conn: PgConnection) {
+    if pg_major_version(&mut conn) < 19 {
+        return;
+    }
+
+    // Pruning clears the hint even without setting all-visible, so each case needs a fresh table.
+    fn all_visible_pages_after(conn: &mut PgConnection, table: &str, scan_suffix: &str) -> i32 {
+        format!(
+            r#"
+            CREATE UNLOGGED TABLE {table} (id serial8 PRIMARY KEY, body text, pad text)
+                WITH (autovacuum_enabled = off);
+            INSERT INTO {table} (body, pad)
+                SELECT 'apple', repeat('x', 200) FROM generate_series(1, 4000);
+            CREATE INDEX {table}_idx ON {table} USING paradedb (id, body);
+            "#
+        )
+        .execute(conn);
+
+        // PostgreSQL's own scans pass the hint too, so the plan has to be ours.
+        let query = format!("SELECT pad FROM {table} WHERE body @@@ 'apple' {scan_suffix}");
+        let plan: Vec<(String,)> = format!("EXPLAIN (COSTS OFF) {query}").fetch(conn);
+        assert!(
+            plan.iter()
+                .any(|(line,)| line.contains("ParadeDB Base Scan")),
+            "{plan:?}"
+        );
+        let rows: Vec<(String,)> = query.fetch(conn);
+        assert_eq!(rows.len(), 4000);
+
+        // ANALYZE counts the visibility map's bits into `relallvisible` and sets none itself.
+        format!("ANALYZE {table}").execute(conn);
+        format!("SELECT relallvisible FROM pg_class WHERE oid = '{table}'::regclass")
+            .fetch_one::<(i32,)>(conn)
+            .0
+    }
+
+    "SET max_parallel_workers_per_gather = 0".execute(&mut conn);
+    assert_eq!(
+        all_visible_pages_after(&mut conn, "vm_locked", "FOR UPDATE"),
+        0
+    );
+    assert!(all_visible_pages_after(&mut conn, "vm_read", "") > 0);
+}
+
+#[rstest]
 #[tokio::test]
-async fn visibility_map_shortcuts(database: Db) {
+async fn visibility_map_shortcuts(database: Db, #[values(1, 2)] _part: u32) {
     let pool = MutexObjectPool::<PgConnection>::new(
         move || block_on(async { database.connection().await }),
         |_| {},
     );
-    "CREATE EXTENSION IF NOT EXISTS pg_search CASCADE".execute(&mut pool.pull());
+    "CREATE EXTENSION IF NOT EXISTS pg_search".execute(&mut pool.pull());
     let default: (String,) =
         "SHOW paradedb.enable_visibility_map_shortcuts".fetch_one(&mut pool.pull());
     assert_eq!(default.0, "on");
 
-    proptest!(ProptestConfig::with_cases(32), |(
+    // The two parts run as parallel tests, 32 cases in total.
+    proptest!(ProptestConfig::with_cases(16), |(
         num_docs in 256u32..2048,
         padding in 32u32..600,
         fillfactor in 50u32..100,
@@ -155,13 +201,13 @@ async fn visibility_map_shortcuts(database: Db) {
             for enabled in [true, false] {
                 format!("SET paradedb.enable_visibility_map_shortcuts = {enabled}").execute(&mut conn);
                 for workers in [0, 2] {
-                    format!("SET max_parallel_workers_per_gather = {workers}").execute(&mut conn);
+                    format!("SET max_parallel_workers_per_gather = {workers}").execute_and_discard_plans(&mut conn);
                     let count: (i64,) =
                         "SELECT count(*) FROM visibility_blocks WHERE id @@@ pdb.all()"
                             .fetch_one(&mut conn);
                     prop_assert_eq!(count, expected_count, "phase {}, shortcuts {}, workers {}", phase, enabled, workers);
                 }
-                "SET max_parallel_workers_per_gather = 0".execute(&mut conn);
+                "SET max_parallel_workers_per_gather = 0".execute_and_discard_plans(&mut conn);
                 let query = "SELECT count(*), sum(value) FROM visibility_blocks WHERE title === 'database'";
                 let (plan,): (serde_json::Value,) =
                     format!("EXPLAIN (FORMAT JSON) {query}").fetch_one(&mut conn);

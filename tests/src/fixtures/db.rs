@@ -112,9 +112,8 @@ impl Db {
         CLEANUP.call_once(|| {
             block_on(async {
                 let url = dotenvy::var("DATABASE_URL").expect("DATABASE_URL must be set");
-                let mut conn = PgConnection::connect(&url)
-                    .await
-                    .expect("test cleanup connection");
+                let mut conn =
+                    tolerate_transient_setup!("test cleanup connection", PgConnection::connect(&url));
                 let exists: bool =
                     sqlx::query_scalar("SELECT to_regclass('_sqlx_test.databases') IS NOT NULL")
                         .fetch_one(&mut conn)
@@ -199,6 +198,12 @@ where
 {
     fn execute(self, connection: &mut PgConnection) {
         block_on(async { self.execute_async(connection).await })
+    }
+
+    /// Use after changing planner settings when repeating the same query.
+    /// SQLx caches prepared statements, and SET alone can leave the old plan in use.
+    fn execute_and_discard_plans(self, connection: &mut PgConnection) {
+        format!("{}; DISCARD PLANS;", self.as_ref()).execute(connection);
     }
 
     #[allow(async_fn_in_trait)]

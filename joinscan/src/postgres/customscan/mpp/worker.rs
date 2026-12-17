@@ -29,7 +29,9 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionContext;
-use datafusion_distributed::grpc::{BoxCloneSyncChannel, create_worker_client};
+use datafusion_distributed::grpc::{
+    BoxCloneSyncChannel, EndpointExt, ServerExt, create_worker_client,
+};
 use datafusion_distributed::{
     ChannelResolver, DistributedConfig, DistributedExt, SessionStateBuilderExt, Worker,
     WorkerChannel, WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse, WorkerQueryContext,
@@ -47,7 +49,7 @@ use crate::postgres::ParallelScanState;
 use crate::postgres::customscan::datafusion::memory::{WorkMemMemoryPool, build_runtime_env};
 use crate::postgres::customscan::datafusion::{all_pg_search_udafs, all_pg_search_udfs};
 use crate::postgres::customscan::mpp::dsm_stream::{
-    DsmAsyncStream, ServerProc, build_worker_streams, proc_wakeup_slot,
+    DsmAsyncStream, DsmLease, DsmLeased, ServerProc, build_worker_streams, proc_wakeup_slot,
 };
 use crate::postgres::customscan::mpp::glue::{
     BgWorkerCount, MppBudget, MppLeaderState, WorkerSession, register_worker_streams_on_dsm_detach,
@@ -177,13 +179,13 @@ impl DsmGrpcChannelResolver {
 }
 
 /// HTTP/2 per-stream flow-control window (`4 MiB`, matching `HTTP2_MAX_FRAME_SIZE`) so shuffle
-/// batches do not stall on `65,535`-byte `WINDOW_UPDATE` round-trips over the DSM rings while
-/// keeping per-connection transport buffering bounded.
+/// batches do not stall on `65,535`-byte `WINDOW_UPDATE` round-trips over the DSM rings.
+///
+/// `datafusion-distributed` reads every partition over its own stream and sets the connection
+/// window to the HTTP/2 maximum (`with_distributed_datafusion_defaults`), so that unread
+/// partitions cannot starve the one a query waits for. This window is therefore what bounds the
+/// transport's buffering: up to `4 MiB` per open partition stream, outside `work_mem`.
 const HTTP2_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
-
-/// HTTP/2 connection-level flow-control window (`8 MiB`, also passed to
-/// `with_distributed_worker_connection_buffer_budget_bytes`).
-const HTTP2_CONNECTION_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
 
 /// HTTP/2 maximum frame payload size (`4 MiB`, up from the `16 KiB` spec default) so `FlightData`
 /// messages are sent and received in a single `DATA` frame without `16 KiB` chunking/reassembly.
@@ -192,8 +194,8 @@ const HTTP2_MAX_FRAME_SIZE: u32 = 4 * 1024 * 1024;
 fn mpp_grpc_server_builder() -> Server {
     Server::builder()
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_SIZE)
-        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_SIZE)
         .max_frame_size(HTTP2_MAX_FRAME_SIZE)
+        .with_distributed_datafusion_defaults()
 }
 
 #[async_trait]
@@ -232,8 +234,8 @@ impl ChannelResolver for DsmGrpcChannelResolver {
         let endpoint = Endpoint::from_shared(url.as_str().to_owned())
             .map_err(|e| DataFusionError::Internal(format!("mpp: invalid endpoint '{url}': {e}")))?
             .initial_stream_window_size(HTTP2_STREAM_WINDOW_SIZE)
-            .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_SIZE)
-            .max_frame_size(HTTP2_MAX_FRAME_SIZE);
+            .max_frame_size(HTTP2_MAX_FRAME_SIZE)
+            .with_distributed_datafusion_defaults();
         let tonic_channel = endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
             let slot = Arc::clone(&stream_slot);
             async move {
@@ -262,7 +264,7 @@ pub(crate) enum MppMetricsCollection {
 }
 
 impl MppMetricsCollection {
-    pub(crate) fn from_instrument(instrument: *mut pg_sys::Instrumentation) -> Self {
+    pub(crate) fn from_instrument<T>(instrument: *mut T) -> Self {
         if instrument.is_null() {
             Self::Disabled
         } else {
@@ -353,17 +355,11 @@ fn build_mpp_session_context(
         .with_distributed_desired_task_count_handler(n_participants)
         .with_distributed_compression(None)
         .expect("with_distributed_compression")
-        .with_distributed_worker_connection_buffer_budget_bytes(
-            HTTP2_CONNECTION_WINDOW_SIZE as usize,
-        )
-        .expect("with_distributed_worker_connection_buffer_budget_bytes")
         .with_distributed_broadcast_joins(true)
         .expect("with_distributed_broadcast_joins")
-        // Disable the use of distributed dynamic filters until we fix
-        // https://github.com/paradedb/datafusion-distributed/issues/107
-        .with_distributed_remote_dynamic_filters(false)
+        .with_distributed_remote_dynamic_filters(true)
         .expect("with_distributed_remote_dynamic_filters")
-        .with_distributed_dynamic_filter_collection(false)
+        .with_distributed_dynamic_filter_collection(true)
         .expect("with_distributed_dynamic_filter_collection")
         .with_distributed_metrics_collection(metrics.is_enabled())
         .expect("with_distributed_metrics_collection")
@@ -371,16 +367,31 @@ fn build_mpp_session_context(
     SessionContext::new_with_state(state_builder.build())
 }
 
-#[derive(Clone, Copy)]
-struct SpillNotifier(*mut ParallelScanState);
+#[derive(Clone)]
+struct SpillNotifier {
+    parallel_state: DsmLeased<std::ptr::NonNull<ParallelScanState>>,
+}
 
-// SAFETY: `ParallelScanState::mark_spilled` only stores to an `AtomicU32` inside the DSM segment.
+// SAFETY: `ParallelScanState::mark_spilled` only stores to an `AtomicU32` inside the DSM segment,
+// and `DsmLeased::try_access` holds a `DsmAccessGuard` across that store so `on_dsm_detach` cannot
+// unmap the segment concurrently or beforehand (even if `shutdown_timeout` expires).
 unsafe impl Send for SpillNotifier {}
 unsafe impl Sync for SpillNotifier {}
 
 impl SpillNotifier {
-    fn mark_spilled(self) {
-        unsafe { (*self.0).mark_spilled() }
+    fn new(parallel_state: *mut ParallelScanState, dsm_lease: &DsmLease) -> Self {
+        let ptr = std::ptr::NonNull::new(parallel_state)
+            .expect("ParallelScanState pointer must be non-null");
+        Self {
+            parallel_state: dsm_lease.bind(ptr),
+        }
+    }
+
+    fn mark_spilled(&self) {
+        let Some(parallel_state) = self.parallel_state.try_access() else {
+            return;
+        };
+        unsafe { parallel_state.as_ref().mark_spilled() }
     }
 }
 
@@ -412,15 +423,10 @@ pub fn init_worker_base_session_state() {
 /// Process-wide base [`SessionState`] for MPP workers: pre-registers DataFusion's default
 /// function registries plus `pg_search` UDFs/UDAFs with empty analyzer/optimizer rule lists so
 /// neither `Worker` creation nor per-task `coordinator_channel` setup rebuilds them, and applies
-/// current GUC settings (`apply_paradedb_session_config` plus `inlist_mode`) once per query.
-fn worker_base_session_state(inlist_mode: crate::gucs::InListPushdownMode) -> SessionState {
+/// current GUC settings (`apply_paradedb_session_config`) once per query.
+fn worker_base_session_state() -> SessionState {
     let mut cfg = WORKER_BASE_SESSION_STATE.config().clone();
     crate::postgres::customscan::joinscan::scan_state::apply_paradedb_session_config(&mut cfg);
-    if inlist_mode == crate::gucs::InListPushdownMode::LazySortProbe {
-        cfg.options_mut()
-            .optimizer
-            .hash_join_inlist_pushdown_max_distinct_values = inlist_mode.max_distinct_values();
-    }
     SessionStateBuilder::new_from_existing(WORKER_BASE_SESSION_STATE.clone())
         .with_config(cfg)
         .build()
@@ -472,7 +478,6 @@ fn build_mpp_worker(
 
     let work_mem_bytes = unsafe { pg_sys::work_mem as usize * 1024 };
     let hash_mem_multiplier = unsafe { pg_sys::hash_mem_multiplier };
-    let inlist_mode = unsafe { (*parallel_state).inlist_pushdown_mode };
     let codec = PgSearchPhysicalExtensionCodec::new_worker(
         Some(parallel_state),
         index_segment_views,
@@ -507,7 +512,7 @@ fn build_mpp_worker(
                 .build())
         }
     })
-    .with_base_session_state(worker_base_session_state(inlist_mode))
+    .with_base_session_state(worker_base_session_state())
 }
 
 /// When `leader.leader_participation.is_participating()`, attach an in-process `Worker` at
@@ -537,7 +542,7 @@ fn setup_leader_worker(
         .take()
         .expect("participating leader must have inbound DSM server streams");
 
-    let spill_notifier = SpillNotifier(scan_ptr);
+    let spill_notifier = SpillNotifier::new(scan_ptr, leader.session.shutdown_handle.lease());
     let on_spill: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         spill_notifier.mark_spilled();
         leader_spilled.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -610,9 +615,6 @@ pub(crate) fn run_mpp_worker(inputs: MppWorkerInputs, runtime: &PgTokioRuntime) 
             }
         };
     let detach_handle = streams.detach_handle;
-    unsafe {
-        register_worker_streams_on_dsm_detach(worker_session.dsm_seg, detach_handle.clone());
-    }
 
     // In the symmetric mesh across `0..n_procs`, every background worker sees `n_procs - 1` peers
     // (`0` plus `n_procs - 2` sibling background workers), so total background workers is
@@ -623,8 +625,16 @@ pub(crate) fn run_mpp_worker(inputs: MppWorkerInputs, runtime: &PgTokioRuntime) 
         dispatcher,
         streams.client_streams,
     ));
+    unsafe {
+        register_worker_streams_on_dsm_detach(
+            worker_session.dsm_seg,
+            detach_handle.clone(),
+            Arc::clone(&peer_resolver),
+            runtime.shutdown_handle(),
+        );
+    }
 
-    let spill_state = SpillNotifier(parallel_state);
+    let spill_state = SpillNotifier::new(parallel_state, detach_handle.lease());
     let worker = build_mpp_worker(
         parallel_state,
         Some(expr_context_guard.as_ptr()),

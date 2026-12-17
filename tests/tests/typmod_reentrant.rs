@@ -28,7 +28,7 @@ use tests::fixtures::*;
 use tokio::time::timeout;
 
 const SETUP_SQL: &str = r#"
-CREATE EXTENSION IF NOT EXISTS pg_search CASCADE;
+CREATE EXTENSION IF NOT EXISTS pg_search;
 SELECT 'x'::pdb.simple('alias=reentrant_seed');
 -- While the session setting is on, the first row check calls back into the typmod functions:
 -- `generic_typmod_out` goes through `load_typmod`, and the cast through `save_typmod`.
@@ -36,7 +36,7 @@ CREATE FUNCTION typmod_reentrant_gate() RETURNS bool LANGUAGE plpgsql AS
 $$ BEGIN
     IF current_setting('typmod_reentrant.gate', true) = 'on' THEN
         PERFORM set_config('typmod_reentrant.gate', 'off', true);
-        PERFORM paradedb.generic_typmod_out(id) FROM paradedb._typmod_cache
+        PERFORM pdb.generic_typmod_out(id) FROM paradedb._typmod_cache
             WHERE typmod = ARRAY['alias=reentrant_seed'];
         PERFORM 'x'::pdb.simple('alias=reentrant_inner');
     END IF;
@@ -83,7 +83,7 @@ async fn load_typmod_reentered_through_spi(database: Db) -> Result<()> {
     .await?;
     run_gated(
         &database,
-        format!("SELECT paradedb.generic_typmod_out({seed_id})"),
+        format!("SELECT pdb.generic_typmod_out({seed_id})"),
     )
     .await
 }

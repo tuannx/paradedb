@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-//! Fault tolerance for qgen under Antithesis.
+//! Fault tolerance for qgen under DST.
 //!
 //! Retries are unbounded by default: any finite window is one the fault injector can outlast, so
 //! a transient fault must never fail the run on its own. Liveness is asserted from the outside —
@@ -24,7 +24,7 @@
 //! force can failing to make progress fail the run, which no fault schedule can fake.
 //!
 //! The unpause deadline also makes a server-side `statement_timeout` (57014) attributable:
-//! Antithesis pauses threads, so any fixed timeout can be exceeded while faults are active. Only
+//! The DST runner can pause threads, so any fixed timeout can be exceeded while faults are active. Only
 //! when an attempt ran start to finish inside one declared pause is "the query could not finish
 //! in time on a healthy database" a real finding.
 
@@ -32,8 +32,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::executor::block_on;
 use lockfree_object_pool::MutexObjectPool;
 use sqlx::PgConnection;
+
+use super::db::Db;
 
 /// What kind of fault-induced failure occurred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,21 +203,36 @@ pub fn sql_attempt<T>(result: Result<T, sqlx::Error>) -> Attempt<Result<T, sqlx:
     }
 }
 
+pub struct QgenConnectionPool {
+    database: Db,
+    connections: MutexObjectPool<Option<PgConnection>>,
+}
+
+impl QgenConnectionPool {
+    pub fn new(database: Db) -> Self {
+        Self {
+            database,
+            connections: MutexObjectPool::new(|| None, |_| {}),
+        }
+    }
+}
+
 /// Runs `op` against pooled connections, retrying transient faults until it resolves.
 ///
 /// A lost connection is never returned to the pool (the next `pull` builds a live one); a
 /// cancelled statement keeps its connection, which is still usable. Retries are bounded only
 /// while a pause is declared — see the module doc.
 pub fn retry_transient<T>(
-    pool: &MutexObjectPool<PgConnection>,
+    pool: &QgenConnectionPool,
     what: &str,
     mut op: impl FnMut(&mut PgConnection) -> Attempt<T>,
 ) -> Result<T, RetryError> {
     let mut retry = FaultRetry::default();
     loop {
         let witness = PauseWitness::take(pause_source());
-        let mut conn = pool.pull();
-        let attempt = op(&mut conn);
+        let mut slot = pool.connections.pull();
+        let conn = slot.get_or_insert_with(|| block_on(pool.database.connection()));
+        let attempt = op(conn);
         let (kind, err) = match attempt {
             Attempt::Done(value) => {
                 retry.note_resolved();
@@ -224,9 +242,8 @@ pub fn retry_transient<T>(
         };
         match kind {
             TransientKind::ConnectionLost => {
-                // The peer is gone; leak the connection rather than let `Drop` return it to the
-                // pool, where a later `pull` would hand it back out.
-                std::mem::forget(conn);
+                // Drop the socket even if PostgreSQL has yet to notice the connection failed.
+                drop(slot.take());
             }
             TransientKind::QueryCanceled => {
                 if witness.still_paused(pause_source()) {

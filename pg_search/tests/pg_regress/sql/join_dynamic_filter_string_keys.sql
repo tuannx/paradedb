@@ -1,7 +1,7 @@
 -- Hash-join InList dynamic filters on string-backed join keys.
 --
--- `uuid` and tokenizer-cast text columns both store as Utf8View, the same
--- as a plain `text` field, but only `text` used to convert the join-derived
+-- `uuid` and tokenizer-cast text columns both store their terms as text, the
+-- same as a plain `text` field, but only `text` used to convert the join-derived
 -- InList into a TermSetQuery. The others fell back to a post-search pre-filter,
 -- so the probe side read every document in the index.
 --
@@ -66,14 +66,14 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF)
 SELECT b.ordinal
 FROM strkey_build b
 JOIN strkey_probe p ON p.fk_uuid = b.id
-WHERE b.id @@@ paradedb.all() AND b.keep = true AND p.amount >= 0
+WHERE b.id @@@ pdb.all() AND b.keep = true AND p.amount >= 0
 ORDER BY b.ordinal ASC
 LIMIT 10;
 
 SELECT b.ordinal
 FROM strkey_build b
 JOIN strkey_probe p ON p.fk_uuid = b.id
-WHERE b.id @@@ paradedb.all() AND b.keep = true AND p.amount >= 0
+WHERE b.id @@@ pdb.all() AND b.keep = true AND p.amount >= 0
 ORDER BY b.ordinal ASC
 LIMIT 10;
 
@@ -85,31 +85,31 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF)
 SELECT b.ordinal
 FROM strkey_build b
 JOIN strkey_probe p ON p.fk_txt = b.id_txt
-WHERE b.id @@@ paradedb.all() AND b.keep = true AND p.amount >= 0
+WHERE b.id @@@ pdb.all() AND b.keep = true AND p.amount >= 0
 ORDER BY b.ordinal ASC
 LIMIT 10;
 
 SELECT b.ordinal
 FROM strkey_build b
 JOIN strkey_probe p ON p.fk_txt = b.id_txt
-WHERE b.id @@@ paradedb.all() AND b.keep = true AND p.amount >= 0
+WHERE b.id @@@ pdb.all() AND b.keep = true AND p.amount >= 0
 ORDER BY b.ordinal ASC
 LIMIT 10;
 
 -- =============================================================================
--- TEST 3: pushdown disabled, so the pre-filter fallback still gives the same rows
+-- TEST 3: InList materialization disabled, so HashTableLookupExpr pushdown still gives the same rows
 -- =============================================================================
 
-SET paradedb.hash_join_inlist_pushdown_max_distinct_values = 0;
+SET paradedb.hash_join_inlist_max_distinct_values = 0;
 
 SELECT b.ordinal
 FROM strkey_build b
 JOIN strkey_probe p ON p.fk_uuid = b.id
-WHERE b.id @@@ paradedb.all() AND b.keep = true AND p.amount >= 0
+WHERE b.id @@@ pdb.all() AND b.keep = true AND p.amount >= 0
 ORDER BY b.ordinal ASC
 LIMIT 10;
 
-RESET paradedb.hash_join_inlist_pushdown_max_distinct_values;
+RESET paradedb.hash_join_inlist_max_distinct_values;
 
 DROP TABLE strkey_probe;
 DROP TABLE strkey_build;

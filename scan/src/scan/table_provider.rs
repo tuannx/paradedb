@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{HashSet, MvccVisibility};
 use crate::index::fast_fields_helper::{
-    CanonicalColumn, FFHelper, FieldCardinality, FieldDelivery, WhichFastField,
+    CanonicalColumn, FFHelper, FieldCardinality, FieldDelivery, TermKind, WhichFastField,
 };
 use crate::index::mvcc::MvccSatisfies;
 use crate::index::reader::index::{SearchIndexManifest, SearchIndexReader};
@@ -446,10 +446,9 @@ impl PgSearchTableProvider {
                 delivery: FieldDelivery::Deferred,
             } = wff
             {
-                let is_bytes = field_type.is_bytes_storage();
                 deferred.push(DeferredField {
                     name: name.clone(),
-                    is_bytes,
+                    terms: TermKind::of(field_type),
                     cardinality: *cardinality,
                     canonical: CanonicalColumn {
                         indexrelid: self.scan_info.indexrelid.to_u32(),
@@ -505,7 +504,7 @@ impl PgSearchTableProvider {
 
     fn projected_fields_and_schema(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<(Vec<WhichFastField>, SchemaRef)> {
         let active_fields = self.active_fields();
 
@@ -732,7 +731,7 @@ impl TableProvider for PgSearchTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -744,7 +743,7 @@ impl PgSearchTableProvider {
     async fn scan_inner(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

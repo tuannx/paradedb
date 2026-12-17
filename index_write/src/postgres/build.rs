@@ -18,6 +18,7 @@
 
 use crate::api::version::VersionInfo;
 use crate::api::{CTID_FIELD_NAME, FieldName};
+use crate::gucs;
 use crate::index::index_settings;
 use crate::index::mvcc::MvccSatisfies;
 use crate::index::synonym_index::rule_field_options;
@@ -33,9 +34,90 @@ use crate::postgres::utils::{ExtractedFieldAttribute, extract_field_attributes};
 use crate::schema::{MIN_QUANTIZATION_DIMENSIONS, SearchFieldConfig, SearchFieldType};
 use anyhow::Result;
 use pgrx::*;
+use std::ffi::CStr;
+use std::os::raw::c_char;
+use std::ptr::null_mut;
 use tantivy::Index;
 use tantivy::schema::Schema;
 use tantivy::schema::VectorOptions;
+
+/// The steps of an index build. A variant's number is its `pg_stat_progress_create_index`
+/// subphase, so variants are added only at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub(super) enum BuildPhase {
+    Indexing = pg_sys::PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE as i64 + 1,
+    Sampling,
+    Training,
+    Clustering,
+    Merging,
+    Waiting,
+    Finalizing,
+    Scanning,
+    Committing,
+}
+
+impl BuildPhase {
+    pub(super) const ALL: [Self; 9] = [
+        Self::Indexing,
+        Self::Sampling,
+        Self::Training,
+        Self::Clustering,
+        Self::Merging,
+        Self::Waiting,
+        Self::Finalizing,
+        Self::Scanning,
+        Self::Committing,
+    ];
+
+    pub(super) const COUNT: usize = Self::ALL.len();
+
+    /// The phase's position in [`Self::ALL`].
+    pub(super) fn index(self) -> usize {
+        (self as i64 - Self::Indexing as i64) as usize
+    }
+
+    /// The phase's name in `pg_stat_progress_create_index`.
+    fn name(self) -> &'static CStr {
+        match self {
+            Self::Indexing => c"indexing tuples",
+            Self::Sampling => c"sampling partition boundaries",
+            Self::Training => c"training vector partitions",
+            Self::Clustering => c"clustering/training vectors",
+            Self::Merging => c"merging segments",
+            Self::Waiting => c"waiting for workers to finish indexing/clustering",
+            Self::Finalizing => c"finalizing index",
+            Self::Scanning => c"scanning table",
+            Self::Committing => c"committing segment",
+        }
+    }
+
+    /// The phase in one word, for the process title and a worker's activity line.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Indexing => "indexing",
+            Self::Sampling => "sampling",
+            Self::Training => "training",
+            Self::Clustering => "clustering",
+            Self::Merging => "merging",
+            Self::Waiting => "waiting",
+            Self::Finalizing => "finalizing",
+            Self::Scanning => "scanning",
+            Self::Committing => "committing",
+        }
+    }
+}
+
+#[pg_guard]
+pub extern "C-unwind" fn ambuildphasename(phase: i64) -> *mut c_char {
+    if phase == pg_sys::PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE as i64 {
+        return c"initializing".as_ptr().cast_mut();
+    }
+    BuildPhase::ALL
+        .into_iter()
+        .find(|candidate| *candidate as i64 == phase)
+        .map_or(null_mut(), |phase| phase.name().as_ptr().cast_mut())
+}
 
 #[pg_guard]
 pub extern "C-unwind" fn ambuild(
@@ -68,9 +150,11 @@ pub extern "C-unwind" fn ambuild(
         index_relation.refuse_second_index(&heap_relation);
     }
 
-    let heap_tuples = build_index(heap_relation, index_relation.clone(), is_concurrent)
+    let mut build = build_index(heap_relation, index_relation.clone(), is_concurrent)
         .unwrap_or_else(|e| panic!("{e}"));
+    let heap_tuples = build.reltuples();
 
+    build.leader.enter(BuildPhase::Finalizing);
     pgrx::debug1!("build_index: flushing buffers");
 
     // At the conclusion of the build, log all pages to the WAL if required.
@@ -92,6 +176,7 @@ pub extern "C-unwind" fn ambuild(
     // `emit_init_record` checks `need_wal`; restore the flag suppressed above.
     index_relation.set_need_wal(needs_wal);
     custom_rmgr::emit_init_record(&index_relation);
+    build.finish(index_relation.name()).report();
 
     let mut result = unsafe { PgBox::<pg_sys::IndexBuildResult>::alloc0() };
     result.heap_tuples = heap_tuples;
@@ -109,6 +194,10 @@ pub unsafe extern "C-unwind" fn ambuildempty(index_relation: pg_sys::Relation) {
 }
 
 unsafe fn build_empty(index_relation: &PgSearchRelation) {
+    crate::postgres::storage::mutable_cache::invalidate_index(
+        pg_sys::MyDatabaseId,
+        index_relation.oid(),
+    );
     unsafe {
         MetaPage::init(index_relation);
     }
@@ -170,15 +259,8 @@ unsafe fn validate_index_config(index_relation: &PgSearchRelation) {
         });
     }
 
-    let datetime_configs = options.datetime_config();
-    if created_by_version.stores_datetimes_in_i64() {
-        if datetime_configs.iter().flatten().next().is_some() {
-            warning!(
-                "As of v0.24.1, \"datetime_fields\" is deprecated and should be removed. It no longer has any effect. The performance improvement options it provided are now on by default."
-            );
-        }
-    } else {
-        for (field_name, config) in datetime_configs.iter().flatten() {
+    if !created_by_version.stores_datetimes_in_i64() {
+        for (field_name, config) in options.datetime_config().iter().flatten() {
             validate_field_config(field_name, config, options, |t| {
                 matches!(t, SearchFieldType::Date(_))
             });
@@ -190,7 +272,9 @@ unsafe fn validate_index_config(index_relation: &PgSearchRelation) {
             pg_sys::ereport!(
                 ERROR,
                 PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
-                format!("vector field '{field_name}' must declare dimensions using vector(N)")
+                format!(
+                    "vector field '{field_name}' must declare dimensions using pdb.vector(N) or vector(N)"
+                )
             );
         }
     }
@@ -252,13 +336,44 @@ unsafe fn validate_index_config(index_relation: &PgSearchRelation) {
     let schema = planned_schema(index_relation);
     check_fast_dims(&schema, &sort_by, "sort_by").unwrap_or_else(|e| panic!("{e}"));
 
+    // A scalar `partition_by` gives each range partition its own clusters, while vector search
+    // routes and budgets probes as if the segments partitioned the vector space. A vector index
+    // is partitioned by its vector field or not at all, unless the session sets
+    // `paradedb.vector_allow_scalar_partition` for queries that each filter to one partition.
+    let vector_partition =
+        partition_vector_field(&schema, &partition_by).unwrap_or_else(|e| panic!("{e}"));
+    let vector_field = options
+        .attributes()
+        .iter()
+        .find(|(_, attr)| matches!(attr.tantivy_type, SearchFieldType::Vector(..)))
+        .map(|(name, _)| name.clone());
+    if let Some(vector_field) = vector_field
+        && vector_partition.is_none()
+        && !partition_by.is_empty()
+        && !gucs::vector_allow_scalar_partition()
+    {
+        let fields = partition_by
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "partition_by = '{fields}' is not supported on an index with a vector field"
+            ),
+            function_name!(),
+        )
+        .set_hint(format!(
+            "Each partition gets its own clusters, so recall holds only for queries that filter to one partition; to build it anyway, SET paradedb.vector_allow_scalar_partition = on; otherwise leave partition_by unset (or set it to '{vector_field}') to partition by the vector field, or set partition_by = ''."
+        ))
+        .report(PgLogLevel::ERROR);
+    }
+
     // `partition_by` cuts on the raw heap value and prunes on the columnar field, so a
     // normalized one leaves it with boundaries nothing can test against. `sort_by` only lays the
     // segment out, and a normalized one still orders it, so that costs pruning alone.
-    if partition_vector_field(&schema, &partition_by)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .is_none()
-    {
+    if vector_partition.is_none() {
         check_fast_dims(&schema, &partition_by, "partition_by").unwrap_or_else(|e| panic!("{e}"));
         if let Some(dim) = normalized_dims(&schema, &partition_by).first() {
             panic!(
@@ -415,11 +530,8 @@ mod tests {
 
     #[pg_test]
     fn vector_index_rejects_unspecified_dimensions() {
-        Spi::run(
-            "CREATE EXTENSION IF NOT EXISTS vector;
-             CREATE TABLE unspecified_vector_dims (id BIGINT, embedding vector);",
-        )
-        .unwrap();
+        Spi::run("CREATE TABLE unspecified_vector_dims (id BIGINT, embedding pdb.vector);")
+            .unwrap();
         for rows in ["", "(1, NULL)", "(1, '[1,2,3]')"] {
             Spi::run("TRUNCATE unspecified_vector_dims").unwrap();
             if !rows.is_empty() {
@@ -442,7 +554,7 @@ mod tests {
                             CREATE INDEX ON unspecified_vector_dims USING paradedb (id, embedding)
                             WITH (target_segment_count = 4{partition_option});
                         EXCEPTION WHEN invalid_parameter_value THEN
-                            IF SQLERRM <> 'vector field ''embedding'' must declare dimensions using vector(N)' THEN
+                            IF SQLERRM <> 'vector field ''embedding'' must declare dimensions using pdb.vector(N) or vector(N)' THEN
                                 RAISE;
                             END IF;
                             RETURN;

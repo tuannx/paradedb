@@ -21,6 +21,85 @@ use sqlx::PgConnection;
 use tests::fixtures::*;
 
 #[rstest]
+fn semijoin_worker_deduplication(mut conn: PgConnection) {
+    if pg_major_version(&mut conn) < 19 {
+        return;
+    }
+
+    r#"
+    CREATE TABLE semi_worker_p (id int PRIMARY KEY, company_id int NOT NULL, description text);
+    CREATE TABLE semi_worker_c (id int PRIMARY KEY, name text);
+    CREATE TABLE semi_worker_d (id int PRIMARY KEY, company_id int NOT NULL, name text);
+    INSERT INTO semi_worker_p
+        SELECT i, i % 500, CASE WHEN i % 3 = 0 THEN 'widget' ELSE 'gadget' END
+        FROM generate_series(1, 20000) i;
+    INSERT INTO semi_worker_c SELECT i, 'company ' || i FROM generate_series(0, 499) i;
+    INSERT INTO semi_worker_d
+        SELECT i, i % 40, CASE WHEN i % 2 = 0 THEN 'Engineering' ELSE 'Sales' END
+        FROM generate_series(1, 20000) i;
+    CREATE INDEX semi_worker_p_company ON semi_worker_p (company_id);
+    CREATE INDEX semi_worker_p_idx ON semi_worker_p USING bm25 (id, company_id, description);
+    CREATE INDEX semi_worker_c_idx ON semi_worker_c USING bm25 (id, name);
+    CREATE INDEX semi_worker_d_idx ON semi_worker_d USING bm25 (id, company_id, name);
+    ANALYZE semi_worker_p;
+    ANALYZE semi_worker_c;
+    ANALYZE semi_worker_d;
+    SET max_parallel_workers_per_gather = 4;
+    SET min_parallel_table_scan_size = 0;
+    SET min_parallel_index_scan_size = 0;
+    SET parallel_setup_cost = 0;
+    SET parallel_tuple_cost = 0;
+    SET enable_sort = off;
+    SET enable_incremental_sort = off;
+    SET enable_hashjoin = off;
+    SET enable_mergejoin = off;
+    SET enable_memoize = off;
+    SET enable_material = off;
+    SET paradedb.enable_join_custom_scan = off;
+    "#
+    .execute(&mut conn);
+
+    let query = r#"
+        SELECT p.id
+        FROM semi_worker_p p
+        WHERE p.company_id IN (
+            SELECT c.id FROM semi_worker_c c
+            JOIN semi_worker_d d ON d.company_id = c.id
+            WHERE d.name ||| 'Engineering'
+        ) AND p.description ||| 'widget'
+        LIMIT 20000
+    "#;
+    let (plan,): (Value,) =
+        format!("EXPLAIN (FORMAT JSON, COSTS OFF) {query}").fetch_one(&mut conn);
+    let native_plan = plan.to_string();
+    // Both sides of Gather must deduplicate, or this misses the worker relation.
+    assert!(
+        native_plan.matches("\"Strategy\":\"Hashed\"").count() >= 2,
+        "{plan}"
+    );
+    assert!(native_plan.contains("\"Node Type\":\"Gather\""), "{plan}");
+
+    let mut expected: Vec<(i32,)> = query.fetch(&mut conn);
+    expected.sort_unstable();
+    let reference: Vec<_> = (1..=20000)
+        .filter(|id| id % 3 == 0 && id % 500 < 40 && (id % 500) % 2 == 0)
+        .map(|id| (id,))
+        .collect();
+    assert_eq!(expected, reference);
+
+    "SET paradedb.enable_join_custom_scan = on".execute(&mut conn);
+    let plan: Vec<(String,)> = format!("EXPLAIN (COSTS OFF) {query}").fetch(&mut conn);
+    assert!(
+        plan.iter()
+            .any(|(line,)| line.contains("ParadeDB Join Scan")),
+        "{plan:?}"
+    );
+    let mut actual: Vec<(i32,)> = query.fetch(&mut conn);
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[rstest]
 fn joins_return_correct_results(mut conn: PgConnection) -> Result<(), sqlx::Error> {
     r#"
     DROP TABLE IF EXISTS a;
@@ -200,7 +279,7 @@ fn joinscan_self_join_matches_fallback(mut conn: PgConnection) -> Result<(), sql
     "SET paradedb.enable_join_custom_scan = on;".execute(&mut conn);
     let joinscan_rows = query.fetch_result::<Row>(&mut conn)?;
 
-    "SET paradedb.enable_join_custom_scan = off;".execute(&mut conn);
+    "SET paradedb.enable_join_custom_scan = off".execute_and_discard_plans(&mut conn);
     let fallback_rows = query.fetch_result::<Row>(&mut conn)?;
 
     assert_eq!(joinscan_rows, fallback_rows);
@@ -272,8 +351,10 @@ fn joinscan_self_join_duplicate_name_sort_matches_fallback(
         "{explain}"
     );
     assert!(explain.contains("VisibilityFilterExec"), "{explain}");
-    assert!(explain.contains("TantivyDecodeExec"), "{explain}");
-    assert!(explain.contains("SegmentedTopKExec"), "{explain}");
+    // Cross-scan self-join sorts decline SegmentedTopKExec (to avoid O(segments^2) buckets)
+    // and fall back to eager decoding on the fanned-out scans plus SortExec.
+    assert!(explain.contains("SortExec: TopK(fetch=3)"), "{explain}");
+    assert!(!explain.contains("SegmentedTopKExec"), "{explain}");
     // Regression guard: both sort keys must appear at distinct physical indices.
     // A single-key collapse would silently return wrong ordering.
     assert!(
@@ -292,7 +373,7 @@ fn joinscan_self_join_duplicate_name_sort_matches_fallback(
     "SET paradedb.enable_join_custom_scan = on;".execute(&mut conn);
     let joinscan_rows = query.fetch_result::<Row>(&mut conn)?;
 
-    "SET paradedb.enable_join_custom_scan = off;".execute(&mut conn);
+    "SET paradedb.enable_join_custom_scan = off".execute_and_discard_plans(&mut conn);
     let fallback_rows = query.fetch_result::<Row>(&mut conn)?;
 
     assert_eq!(joinscan_rows, fallback_rows);
@@ -304,6 +385,100 @@ fn joinscan_self_join_duplicate_name_sort_matches_fallback(
             ("z100".into(), "a003".into(), 100, 3),
         ]
     );
+
+    Ok(())
+}
+
+#[rstest]
+fn joinscan_self_join_multi_segment_sort_matches_fallback(
+    mut conn: PgConnection,
+) -> Result<(), sqlx::Error> {
+    // Multi-segment self-join with distinct per-segment term dictionaries.
+    // Previously, SegmentedTopKExec keyed buckets by indexrelid rather than scan
+    // identity, causing wrong ordering serially (cross-scan sort) and an
+    // out-of-bounds panic under parallel/MPP execution.
+    r#"
+    DROP TABLE IF EXISTS sj;
+    CREATE TABLE sj (id int PRIMARY KEY, ref_id int, author text);
+    CREATE INDEX sj_idx ON sj USING paradedb (id, ref_id, (author::pdb.literal));
+    SET paradedb.global_mutable_segment_rows = 0;
+    INSERT INTO sj
+        SELECT i, (i * 7919) % 400 + 1, 'a' || lpad((i % 53)::text, 2, '0')
+        FROM generate_series(1, 200) i;
+    INSERT INTO sj
+        SELECT i, (i * 7919) % 400 + 1, 'a' || lpad((i % 31 + 40)::text, 2, '0')
+        FROM generate_series(201, 400) i;
+    ANALYZE sj;
+    "#
+    .execute(&mut conn);
+
+    // Case 1 (serial): cross-scan sort across both aliases of the self-join.
+    let serial_query = r#"
+        SELECT a.id, a.author, b.author
+        FROM sj a JOIN sj b ON a.ref_id = b.id
+        WHERE a.id @@@ pdb.all()
+        ORDER BY a.author, b.author DESC, a.id
+        LIMIT 5
+    "#;
+    r#"
+    SET paradedb.enable_custom_scan = on;
+    SET paradedb.enable_join_custom_scan = on;
+    SET max_parallel_workers_per_gather = 0
+    "#
+    .execute_and_discard_plans(&mut conn);
+    let serial_explain = format!("EXPLAIN (COSTS OFF, VERBOSE) {serial_query}")
+        .fetch_scalar::<String>(&mut conn)
+        .join("\n");
+    assert!(
+        serial_explain.contains("Custom Scan (ParadeDB Join Scan)"),
+        "{serial_explain}"
+    );
+    // Only one side (`a`) remains deferred into SegmentedTopKExec; the fanned-out
+    // self-join side (`b`) is decoded eagerly so SegmentedTopKExec never mixes
+    // ordinals from two scans of the same index.
+    assert!(
+        serial_explain.contains("SegmentedTopKExec")
+            && serial_explain.contains("table=a, segments=2, fetch=[author]")
+            && serial_explain.contains("table=b, segments=2, eager=[author]"),
+        "{serial_explain}"
+    );
+    let serial_joinscan = serial_query.fetch_result::<(i32, String, String)>(&mut conn)?;
+    "SET paradedb.enable_join_custom_scan = off".execute_and_discard_plans(&mut conn);
+    let serial_fallback = serial_query.fetch_result::<(i32, String, String)>(&mut conn)?;
+    assert_eq!(serial_joinscan, serial_fallback);
+    assert_eq!(serial_joinscan.len(), 5);
+
+    // Case 2 (parallel / MPP): single-side deferred sort on the multi-segment self-join.
+    let parallel_query = r#"
+        SELECT a.id, a.author
+        FROM sj a JOIN sj b ON a.ref_id = b.id
+        WHERE a.id @@@ pdb.all()
+        ORDER BY a.author DESC, a.id
+        LIMIT 5
+    "#;
+    r#"
+    SET paradedb.enable_join_custom_scan = on;
+    SET max_parallel_workers_per_gather = 2;
+    SET paradedb.mpp_min_rows = 0
+    "#
+    .execute_and_discard_plans(&mut conn);
+    let parallel_explain = format!("EXPLAIN (COSTS OFF, VERBOSE) {parallel_query}")
+        .fetch_scalar::<String>(&mut conn)
+        .join("\n");
+    assert!(
+        parallel_explain.contains("Custom Scan (ParadeDB Join Scan)"),
+        "{parallel_explain}"
+    );
+    assert!(
+        parallel_explain.contains("DistributedExec")
+            && parallel_explain.contains("SegmentedTopKExec"),
+        "{parallel_explain}"
+    );
+    let parallel_joinscan = parallel_query.fetch_result::<(i32, String)>(&mut conn)?;
+    "SET paradedb.enable_join_custom_scan = off".execute_and_discard_plans(&mut conn);
+    let parallel_fallback = parallel_query.fetch_result::<(i32, String)>(&mut conn)?;
+    assert_eq!(parallel_joinscan, parallel_fallback);
+    assert_eq!(parallel_joinscan.len(), 5);
 
     Ok(())
 }
@@ -391,12 +566,12 @@ fn joinscan_cross_table_duplicate_output_name_matches_fallback(
 
     type Row = (String, String);
 
-    "SET paradedb.enable_custom_scan = on; SET paradedb.enable_join_custom_scan = on; DISCARD PLANS;"
-        .execute(&mut conn);
+    "SET paradedb.enable_custom_scan = on; SET paradedb.enable_join_custom_scan = on"
+        .execute_and_discard_plans(&mut conn);
     let joinscan_rows = query.fetch_result::<Row>(&mut conn)?;
 
-    "SET paradedb.enable_custom_scan = off; SET paradedb.enable_join_custom_scan = off; DISCARD PLANS;"
-        .execute(&mut conn);
+    "SET paradedb.enable_custom_scan = off; SET paradedb.enable_join_custom_scan = off"
+        .execute_and_discard_plans(&mut conn);
     let fallback_rows = query.fetch_result::<Row>(&mut conn)?;
 
     assert_eq!(
@@ -479,10 +654,10 @@ fn joinscan_nullable_numeric_composite_sort_matches_fallback(
         );
         assert!(explain.contains("SegmentedTopKExec"), "{explain}");
 
-        "SET paradedb.enable_join_custom_scan = on; DISCARD PLANS;".execute(&mut conn);
+        "SET paradedb.enable_join_custom_scan = on".execute_and_discard_plans(&mut conn);
         let joinscan_rows = query.as_str().fetch_result::<(i32,)>(&mut conn)?;
 
-        "SET paradedb.enable_join_custom_scan = off; DISCARD PLANS;".execute(&mut conn);
+        "SET paradedb.enable_join_custom_scan = off".execute_and_discard_plans(&mut conn);
         let fallback_rows = query.as_str().fetch_result::<(i32,)>(&mut conn)?;
 
         "SET paradedb.enable_join_custom_scan = on;".execute(&mut conn);
@@ -492,4 +667,149 @@ fn joinscan_nullable_numeric_composite_sort_matches_fallback(
     }
 
     Ok(())
+}
+
+/// Runs `query` through the join custom scan with `rank_join` on and off, and through PostgreSQL
+/// with custom scans off, and asserts all three return the same rows.
+fn assert_joinscan_matches_postgres<T>(conn: &mut PgConnection, query: &str) -> Vec<T>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>
+        + Send
+        + Unpin
+        + PartialEq
+        + std::fmt::Debug,
+{
+    "SET paradedb.enable_custom_scan = on; SET paradedb.enable_rank_join = on; DISCARD PLANS;"
+        .execute(conn);
+    let rank_join = query
+        .fetch_result::<T>(conn)
+        .unwrap_or_else(|e| panic!("rank_join on: {e}\n{query}"));
+    "SET paradedb.enable_rank_join = off; DISCARD PLANS;".execute(conn);
+    let hash_join = query
+        .fetch_result::<T>(conn)
+        .unwrap_or_else(|e| panic!("rank_join off: {e}\n{query}"));
+    "SET paradedb.enable_custom_scan = off; DISCARD PLANS;".execute(conn);
+    let postgres = query.fetch::<T>(conn);
+    "RESET paradedb.enable_custom_scan; RESET paradedb.enable_rank_join; DISCARD PLANS;"
+        .execute(conn);
+
+    assert_eq!(rank_join, postgres, "rank_join on\n{query}");
+    assert_eq!(hash_join, postgres, "rank_join off\n{query}");
+    postgres
+}
+
+/// Sets up the shape from https://github.com/paradedb/paradedb/issues/7994: a multi-segment
+/// `{prefix}_users` with a deferred `name` column and a vector, joined to `{prefix}_products` on
+/// `keys` plus a non-equi `age` condition, and to `{prefix}_orders` on the `products` side of
+/// `keys`. Embeddings repeat every `period` rows, so rows tie on distance.
+fn setup_deferred_tie_breaker_join(conn: &mut PgConnection, prefix: &str, rows: i32, period: i32) {
+    format!(
+        r#"
+        CREATE TABLE {prefix}_users (
+            id BIGINT PRIMARY KEY, tenant INT, name TEXT, age INT, embedding vector(3)
+        );
+        CREATE TABLE {prefix}_products (id BIGINT PRIMARY KEY, tenant INT, age INT);
+        CREATE TABLE {prefix}_orders   (id BIGINT PRIMARY KEY, tenant INT);
+
+        INSERT INTO {prefix}_users
+        SELECT i, i % 3, 'bob', i, format('[1,1,%s]', i % {period} + 1)::vector
+        FROM generate_series(1, {rows}) i;
+        INSERT INTO {prefix}_products SELECT i, i % 3, i + 1 FROM generate_series(1, {rows}) i;
+        INSERT INTO {prefix}_orders   SELECT i, i % 3 FROM generate_series(1, {rows}) i;
+
+        CREATE INDEX {prefix}_users_idx ON {prefix}_users
+        USING paradedb (id, tenant, (name::pdb.literal), age, embedding vector_cosine_ops)
+        WITH (target_segment_count = 2);
+        CREATE INDEX {prefix}_products_idx ON {prefix}_products USING paradedb (id, tenant, age);
+        CREATE INDEX {prefix}_orders_idx   ON {prefix}_orders   USING paradedb (id, tenant);
+        "#
+    )
+    .execute(conn);
+
+    let (segments,) =
+        format!("SELECT count(*) FROM pdb.index_segments('{prefix}_users_idx'::regclass)")
+            .fetch_one::<(i64,)>(conn);
+    assert!(
+        segments > 1,
+        "the repro needs more than one segment, got {segments}"
+    );
+}
+
+/// The plan of `query` must have the shape that lost the tie-breaker: deferred fetch and decode
+/// between the two joins, under a merge of more than one partition, with the vector Top-K still on
+/// the probe-side `users` scan.
+fn assert_deferred_tie_breaker_plan(conn: &mut PgConnection, query: &str) {
+    let explain = format!("EXPLAIN (COSTS OFF, TIMING OFF) {query}")
+        .fetch_scalar::<String>(conn)
+        .join("\n");
+    for expected in [
+        "Custom Scan (ParadeDB Join Scan)",
+        "SortPreservingMergeExec",
+        "TantivyDecodeExec: decode=[name]",
+        "TantivyFetchExec: fetch=[name]",
+        "table=u, segments=2, lazy_sort=",
+    ] {
+        assert!(
+            explain.contains(expected),
+            "missing {expected:?}:\n{explain}"
+        );
+    }
+}
+
+/// https://github.com/paradedb/paradedb/issues/7994: a three-way join ordered by a vector distance
+/// with a `users.id` tie-breaker failed with "SanityCheckPlan: order and distribution requirements
+/// stopped holding after physical optimizer rule 'ProjectionPushdown'". After ProjectionPushdown the
+/// deferred fetch and decode reported the tie-breaker as `products.id`, which the outer join's
+/// projection drops. Caught by `qgen::generated_rank_join`.
+///
+/// The failure needs all of: `mpp_min_rows = 0`, parallel workers, more than one `users` segment,
+/// a LIMIT, a deferred `users` column used above the inner join, the outer join keyed on
+/// `products.id`, and the non-equi `age` condition on the inner join.
+#[rstest]
+fn joinscan_vector_tie_breaker_through_deferred_fetch(mut conn: PgConnection) {
+    setup_deferred_tie_breaker_join(&mut conn, "dtb", 10, 10);
+    "SET max_parallel_workers_per_gather = 2; SET paradedb.mpp_min_rows = 0;".execute(&mut conn);
+
+    let query = |limit: i32| {
+        format!(
+            r#"
+            SELECT u.id, round((u.embedding <=> '[1,1,1]')::numeric, 5)::float8
+            FROM dtb_users u
+            JOIN dtb_products p ON u.id = p.id AND u.age < p.age
+            JOIN dtb_orders   o ON p.id = o.id
+            WHERE u.name IS NOT NULL OR o.id @@@ pdb.all()
+            ORDER BY u.embedding <=> '[1,1,1]', u.id
+            LIMIT {limit}
+            "#
+        )
+    };
+
+    assert_deferred_tie_breaker_plan(&mut conn, &query(1));
+    let top1 = assert_joinscan_matches_postgres::<(i64, f64)>(&mut conn, &query(1));
+    assert_eq!(top1.len(), 1);
+    let top5 = assert_joinscan_matches_postgres::<(i64, f64)>(&mut conn, &query(5));
+    assert_eq!(top5.len(), 5);
+}
+
+/// The same shape as `joinscan_vector_tie_breaker_through_deferred_fetch`, with the inner join on
+/// two keys and both `users` keys as tie-breakers, so the ordering can need both swapped back from
+/// their `products` side, not just one. Distances tie, so the tie-breakers decide the rows.
+#[rstest]
+fn joinscan_vector_multi_key_tie_breaker_through_deferred_fetch(mut conn: PgConnection) {
+    setup_deferred_tie_breaker_join(&mut conn, "dtbm", 20, 5);
+    "SET max_parallel_workers_per_gather = 2; SET paradedb.mpp_min_rows = 0;".execute(&mut conn);
+
+    let query = r#"
+        SELECT u.id, u.tenant, round((u.embedding <=> '[1,1,1]')::numeric, 5)::float8
+        FROM dtbm_users u
+        JOIN dtbm_products p ON u.id = p.id AND u.tenant = p.tenant AND u.age < p.age
+        JOIN dtbm_orders   o ON p.id = o.id AND p.tenant = o.tenant
+        WHERE u.name IS NOT NULL OR o.id @@@ pdb.all()
+        ORDER BY u.embedding <=> '[1,1,1]', u.tenant, u.id
+        LIMIT 5
+    "#;
+
+    assert_deferred_tie_breaker_plan(&mut conn, query);
+    let rows = assert_joinscan_matches_postgres::<(i64, i32, f64)>(&mut conn, query);
+    assert_eq!(rows.len(), 5);
 }

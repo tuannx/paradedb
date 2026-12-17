@@ -21,10 +21,11 @@ use super::buffer::{Buffer, BufferManager, BufferMut, init_new_buffer};
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::fsm::FreeSpaceManager;
 use anyhow::Result;
+use common::dst;
 use pgrx::pg_sys;
 use pgrx::pg_sys::BlockNumber;
 use std::fmt::Debug;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 // ---------------------------------------------------------------
 // Linked list implementation over block storage,
 // where each node in the list is a pg_sys::Item
@@ -164,6 +165,10 @@ impl<T: From<PgItem> + Into<PgItem> + Debug + Clone> LinkedItemList<T> {
 
     /// Return a Vec of all the items in this linked list
     pub unsafe fn list(&self, many: Option<usize>) -> Vec<T> {
+        self.list_range(0..many.unwrap_or(usize::MAX))
+    }
+
+    pub unsafe fn list_range(&self, range: Range<usize>) -> Vec<T> {
         let mut items = vec![];
         // Acquire and hold a shared lock on the header for the entire iteration, preventing
         // the list from being swapped out from under us by `atomically()` + `commit()` which
@@ -182,14 +187,20 @@ impl<T: From<PgItem> + Into<PgItem> + Debug + Clone> LinkedItemList<T> {
             let page = buffer.page();
             let mut offsetno = pg_sys::FirstOffsetNumber;
             let max_offset = page.max_offset_number();
+            let page_items = max_offset as usize;
+            if found + page_items <= range.start {
+                found += page_items;
+                blockno = page.next_blockno();
+                continue;
+            }
             while offsetno <= max_offset {
-                if let Some(many) = many
-                    && found >= many
-                {
+                if found >= range.end {
                     break 'outer;
                 }
 
-                if let Some((deserialized, _)) = page.deserialize_item::<T>(offsetno) {
+                if found >= range.start
+                    && let Some((deserialized, _)) = page.deserialize_item::<T>(offsetno)
+                {
                     items.push(deserialized);
                 }
                 offsetno += 1;
@@ -349,6 +360,75 @@ impl<T: From<PgItem> + Into<PgItem> + Debug + Clone> LinkedItemList<T> {
             }
             blockno = page.next_blockno();
         }
+    }
+
+    /// Removes every item after the first `keep` items, returning how many were removed.
+    /// Afterwards, it adds items, beginning after `keep` items, reusing any truncated pages.
+    ///
+    /// Only a suffix is removed, so the offsets of the items that remain don't move. The caller
+    /// must prevent concurrent appends to this list.
+    pub unsafe fn truncate_and_add_items(&mut self, keep: usize, items: &[T]) -> usize {
+        let mut seen = 0;
+        let mut removed = 0;
+        // Hold header lock for iteration safety. See comment in `list()`.
+        let (_header_lock, mut blockno) = self.get_header_and_start_blockno();
+        let mut blockno_to_start_add_items = None;
+
+        // traverse to 'keep'
+        while blockno != pg_sys::InvalidBlockNumber {
+            let buffer = self.bman.get_buffer(blockno);
+            let page = buffer.page();
+            let max_offset = page.max_offset_number();
+            let next_blockno = page.next_blockno();
+            drop(buffer);
+
+            // truncate that page
+            if seen + max_offset as usize > keep {
+                let first_stale = keep.saturating_sub(seen) as pg_sys::OffsetNumber + 1;
+                let mut stale = (first_stale..=max_offset).collect::<Vec<_>>();
+                if !stale.is_empty() {
+                    let mut buffer = self.bman.get_buffer_mut(blockno);
+                    buffer.page_mut().delete_items(&mut stale);
+                }
+                removed += stale.len();
+                blockno_to_start_add_items = Some(blockno);
+            } else if seen + max_offset as usize == keep {
+                blockno_to_start_add_items = Some(blockno);
+            }
+
+            seen += max_offset as usize;
+            blockno = next_blockno;
+            if blockno_to_start_add_items.is_some() {
+                break;
+            }
+        }
+        assert!(
+            blockno_to_start_add_items.is_some(),
+            "we should always reach `keep` before running out of blocks. Otherwise `keep` is likely incorrect"
+        );
+
+        // clear all pages after
+        while blockno != pg_sys::InvalidBlockNumber {
+            let mut buffer = self.bman.get_buffer_mut(blockno);
+            let mut page = buffer.page_mut();
+            let max_offset = page.max_offset_number();
+            let next_blockno = page.next_blockno();
+
+            let mut stale = (pg_sys::FirstOffsetNumber..=max_offset).collect::<Vec<_>>();
+            if !stale.is_empty() {
+                page.delete_items(&mut stale);
+                removed += stale.len();
+            }
+
+            blockno = next_blockno;
+        }
+
+        // add items, starting at the first truncated buffer
+        let write_at_blockno = blockno_to_start_add_items.expect("should always exist by now");
+        let buffer = self.bman.get_buffer_mut(write_at_blockno);
+        self.add_items(items, Some(buffer));
+
+        removed
     }
 
     /// Adds the given items to the list.
@@ -751,7 +831,9 @@ mod tests {
     use tantivy::index::SegmentId;
 
     use crate::postgres::rel::PgSearchRelation;
-    use crate::postgres::storage::block::{FileEntry, SegmentMetaEntry, SegmentMetaEntryImmutable};
+    use crate::postgres::storage::block::{
+        FileEntry, MutableSegmentEntry, SegmentMetaEntry, SegmentMetaEntryImmutable,
+    };
 
     fn random_segment_id() -> SegmentId {
         SegmentId::generate_random()
@@ -774,8 +856,43 @@ mod tests {
     }
 
     #[pg_test]
+    unsafe fn test_linked_items_truncate_across_pages() {
+        let relation_oid = init_paradedb_index();
+        let indexrel = PgSearchRelation::open(relation_oid);
+
+        let ctids =
+            |range: std::ops::Range<u64>| range.map(MutableSegmentEntry::Add).collect::<Vec<_>>();
+        let listed = |list: &LinkedItemList<MutableSegmentEntry>| {
+            list.list(None)
+                .into_iter()
+                .map(|entry| match entry {
+                    MutableSegmentEntry::Add(ctid) => ctid,
+                    MutableSegmentEntry::Remove(_) => panic!("expected only adds"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Enough items to need several pages, cut in the middle of one of them.
+        let mut list = LinkedItemList::<MutableSegmentEntry>::create_with_fsm(&indexrel);
+        list.add_items(&ctids(0..5000), None);
+        assert_eq!(list.truncate_and_add_items(5000, &[]), 0);
+        assert_eq!(list.truncate_and_add_items(1234, &[]), 3766);
+        assert_eq!(listed(&list), (0..1234).collect::<Vec<_>>());
+        assert_eq!(list.truncate_and_add_items(1234, &[]), 0);
+
+        // New items must follow the items that were kept, so the log order holds.
+        list.truncate_and_add_items(1234, &ctids(9000..9003));
+        let expected = (0..1234).chain(9000..9003).collect::<Vec<_>>();
+        assert_eq!(listed(&list), expected);
+
+        // Nothing kept.
+        assert_eq!(list.truncate_and_add_items(0, &[]), expected.len());
+        assert!(listed(&list).is_empty());
+    }
+
+    #[pg_test]
     unsafe fn test_linked_items_garbage_collect_single_page() {
-        let relation_oid = init_bm25_index();
+        let relation_oid = init_paradedb_index();
         let indexrel = PgSearchRelation::open(relation_oid);
         let delete_xid = pg_sys::FrozenTransactionId;
 
@@ -817,7 +934,7 @@ mod tests {
 
     #[pg_test]
     unsafe fn test_linked_items_garbage_collect_multiple_pages() {
-        let relation_oid = init_bm25_index();
+        let relation_oid = init_paradedb_index();
         let indexrel = PgSearchRelation::open(relation_oid);
 
         let deleted_xid = pg_sys::FrozenTransactionId;
@@ -956,7 +1073,7 @@ mod tests {
 
     #[pg_test]
     unsafe fn test_linked_items_duplicate_then_replace() {
-        let relation_oid = init_bm25_index();
+        let relation_oid = init_paradedb_index();
         let indexrel = PgSearchRelation::open(relation_oid);
 
         // Add 2000 entries.
@@ -1014,7 +1131,7 @@ mod tests {
     /// guards against future refactors that could regress it.
     #[pg_test]
     unsafe fn test_linked_items_extension_chain_is_walkable() {
-        let relation_oid = init_bm25_index();
+        let relation_oid = init_paradedb_index();
         let indexrel = PgSearchRelation::open(relation_oid);
 
         // Force the list to span many pages by inserting enough entries
@@ -1064,12 +1181,20 @@ mod tests {
         }
     }
 
-    fn init_bm25_index() -> pg_sys::Oid {
-        Spi::run("CREATE TABLE t (id SERIAL, data TEXT);").unwrap();
-        Spi::run("CREATE INDEX t_idx ON t USING paradedb (id, data)").unwrap();
-        Spi::get_one("SELECT oid FROM pg_class WHERE relname = 't_idx' AND relkind = 'i';")
-            .expect("spi should succeed")
-            .unwrap()
+    fn init_paradedb_index() -> pg_sys::Oid {
+        // Tests that create the same table wait for each other's transaction, so the table
+        // name includes the backend pid.
+        let table = format!("t_{}", unsafe { pg_sys::MyProcPid });
+        Spi::run(&format!("CREATE TABLE {table} (id SERIAL, data TEXT);")).unwrap();
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING paradedb (id, data)"
+        ))
+        .unwrap();
+        Spi::get_one(&format!(
+            "SELECT oid FROM pg_class WHERE relname = '{table}_idx' AND relkind = 'i';"
+        ))
+        .expect("spi should succeed")
+        .unwrap()
     }
 
     fn make_fake_postings(indexrel: &PgSearchRelation) -> FileEntry {

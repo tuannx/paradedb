@@ -27,7 +27,6 @@ use crate::api::builder_fns::{
 };
 use crate::query::SearchQueryInput;
 use crate::query::pdb_query::{pdb, to_search_query_input};
-use crate::query::proximity::ProximityClause;
 use pgrx::{IntoDatum, PgList, direct_function_call, pg_sys};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,46 +70,49 @@ impl SearchOperator {
     }
 
     pub(crate) fn classify_query(self, query: pdb::Query) -> pdb::Query {
-        let (query, score) = match query {
-            pdb::Query::ScoreAdjusted { query, score } => (*query, Some(score)),
-            query => (query, None),
-        };
-        let (mut query, fuzzy_data, slop_data, synonyms) = match query {
+        match query {
+            pdb::Query::ScoreAdjusted { query, score } => pdb::Query::ScoreAdjusted {
+                query: Box::new(self.classify_query(*query)),
+                score,
+            },
             pdb::Query::UnclassifiedString {
                 string,
                 fuzzy_data,
                 slop_data,
                 synonyms,
-            } => (self.text_query(string), fuzzy_data, slop_data, synonyms),
+            } => {
+                let mut query = self.text_query(string);
+                if let Some(rules) = synonyms {
+                    let (pdb::Query::Match { synonyms, .. }
+                    | pdb::Query::TokenizedPhrase { synonyms, .. }
+                    | pdb::Query::ParseWithField { synonyms, .. }) = &mut query
+                    else {
+                        panic!(
+                            "`pdb.expand` expands the `|||`, `&&&`, `###` and `@@@` operators, not `{}`",
+                            self.name()
+                        );
+                    };
+                    *synonyms = Some(rules);
+                }
+                if self != Self::Phrase {
+                    query.apply_fuzzy_data(fuzzy_data);
+                }
+                query.apply_slop_data(slop_data);
+                query
+            }
             pdb::Query::UnclassifiedArray {
                 array,
                 fuzzy_data,
                 slop_data,
-            } => (self.array_query(array), fuzzy_data, slop_data, None),
-            query => (query, None, None, None),
-        };
-        if let Some(rules) = synonyms {
-            let (pdb::Query::Match { synonyms, .. }
-            | pdb::Query::TokenizedPhrase { synonyms, .. }
-            | pdb::Query::ParseWithField { synonyms, .. }) = &mut query
-            else {
-                panic!(
-                    "`pdb.expand` expands the `|||`, `&&&`, `###` and `@@@` operators, not `{}`",
-                    self.name()
-                );
-            };
-            *synonyms = Some(rules);
-        }
-        if self != Self::Phrase {
-            query.apply_fuzzy_data(fuzzy_data);
-        }
-        query.apply_slop_data(slop_data);
-        match score {
-            Some(score) => pdb::Query::ScoreAdjusted {
-                query: Box::new(query),
-                score,
-            },
-            None => query,
+            } => {
+                let mut query = self.array_query(array);
+                if self != Self::Phrase {
+                    query.apply_fuzzy_data(fuzzy_data);
+                }
+                query.apply_slop_data(slop_data);
+                query
+            }
+            query => query,
         }
     }
 
@@ -165,9 +167,7 @@ impl SearchOperator {
                 let query = match rhs {
                     RHSValue::Text(text) => return parse(text, None, None),
                     RHSValue::PdbQuery(query) => query,
-                    RHSValue::ProximityClause(prox @ ProximityClause::Proximity { .. }) => {
-                        proximity(prox)
-                    }
+                    RHSValue::ProximityClause(prox) if prox.is_query() => proximity(prox),
                     RHSValue::ProximityClause(_) | RHSValue::TextArray(_) => self.invalid_rhs(),
                 };
                 return SearchQueryInput::from_unfielded(query);
@@ -237,25 +237,26 @@ impl SearchOperator {
         }
         let field = self.require_field(lhs, field);
         // The runtime classification function mirrors this operator's const-fold path and
-        // takes over when the RHS is a `pdb.query` that planning cannot fold.
+        // takes over when the RHS is a `pdb.query` that planning cannot fold. Its signature has no
+        // schema, because `lookup_internal_function` finds the schema.
         let (query_fn, text_fn, array_fn) = match self {
             Self::Conjunction => (
-                c"paradedb.match_conjunction_search_query_input(paradedb.fieldname, pdb.query)",
+                "match_conjunction_search_query_input(paradedb.fieldname, pdb.query)",
                 c"paradedb.match_conjunction(paradedb.fieldname, text)",
                 c"paradedb.match_conjunction(paradedb.fieldname, text[])",
             ),
             Self::Disjunction => (
-                c"paradedb.match_disjunction_search_query_input(paradedb.fieldname, pdb.query)",
+                "match_disjunction_search_query_input(paradedb.fieldname, pdb.query)",
                 c"paradedb.match_disjunction(paradedb.fieldname, text)",
                 c"paradedb.match_disjunction(paradedb.fieldname, text[])",
             ),
             Self::Term => (
-                c"paradedb.term_search_query_input(paradedb.fieldname, pdb.query)",
+                "term_search_query_input(paradedb.fieldname, pdb.query)",
                 c"paradedb.term(paradedb.fieldname, text)",
                 c"paradedb.term_set(paradedb.fieldname, text[])",
             ),
             Self::Phrase => (
-                c"paradedb.phrase_search_query_input(paradedb.fieldname, pdb.query)",
+                "phrase_search_query_input(paradedb.fieldname, pdb.query)",
                 c"paradedb.phrase(paradedb.fieldname, text)",
                 c"paradedb.phrase_array(paradedb.fieldname, text[])",
             ),

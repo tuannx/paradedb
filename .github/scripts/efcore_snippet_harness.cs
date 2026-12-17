@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations.Schema;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -69,7 +70,7 @@ public sealed class SnippetDbContext(DbContextOptions<SnippetDbContext> options)
             entity.Property(item => item.CreatedAt).HasColumnName("created_at");
             entity.Property(item => item.Metadata).HasColumnName("metadata").HasColumnType("jsonb");
             entity.Property(item => item.WeightRange).HasColumnName("weight_range");
-            entity.Property(item => item.Embedding).HasColumnName("embedding").HasColumnType("vector(8)");
+            entity.Property(item => item.Embedding).HasColumnName("embedding").HasColumnType("pdb.vector(8)");
         });
 
         modelBuilder.Entity<ArrayDemo>(entity =>
@@ -118,6 +119,14 @@ public sealed class SnippetDbContext(DbContextOptions<SnippetDbContext> options)
             entity.HasNoKey();
             entity.Property(synonym => synonym.SetName).HasColumnName("set_name");
             entity.Property(synonym => synonym.Rule).HasColumnName("rule");
+        });
+
+        modelBuilder.Entity<DocumentChunk>(entity =>
+        {
+            entity.ToTable("document_chunks");
+            entity.Property(chunk => chunk.Id).HasColumnName("id");
+            entity.Property(chunk => chunk.DocumentId).HasColumnName("document_id");
+            entity.Property(chunk => chunk.Embedding).HasColumnName("embedding").HasColumnType("pdb.vector(3)");
         });
 
         // __PARADEDB_MODEL_SNIPPET__
@@ -171,4 +180,11 @@ public sealed class Synonym
 {
     public string SetName { get; set; } = "";
     public string Rule { get; set; } = "";
+}
+
+public sealed class DocumentChunk
+{
+    public long Id { get; set; }
+    public long? DocumentId { get; set; }
+    public float[] Embedding { get; set; } = [];
 }

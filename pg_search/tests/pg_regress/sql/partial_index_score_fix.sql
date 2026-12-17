@@ -65,13 +65,13 @@ EXPLAIN (FORMAT TEXT, COSTS OFF, TIMING OFF)
 SELECT id, description, category, rating
 FROM partial_test
 WHERE category = 'Electronics' AND rating >= 4
-AND id @@@ paradedb.all()
+AND id @@@ pdb.all()
 ORDER BY rating DESC;
 
 SELECT id, description, category, rating
 FROM partial_test
 WHERE category = 'Electronics' AND rating >= 4
-AND id @@@ paradedb.all()
+AND id @@@ pdb.all()
 ORDER BY rating DESC;
 
 -- Cleanup
@@ -83,7 +83,7 @@ DROP TABLE partial_test;
 -- ============================================================
 
 -- Setup test table
-CALL paradedb.create_paradedb_test_table(table_name => 'test_partial_index', schema_name => 'paradedb');
+CALL pdb.create_paradedb_test_table(table_name => 'test_partial_index', schema_name => 'paradedb');
 
 -- Create partial index with predicate WHERE category = 'Electronics'
 CREATE INDEX partial_idx ON paradedb.test_partial_index
