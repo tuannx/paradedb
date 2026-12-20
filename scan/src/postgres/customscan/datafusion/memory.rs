@@ -28,7 +28,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Consumer name registered by `datafusion-distributed` for the Flight batches a worker queues
 /// while serving partitions (`src/protocol/grpc/spawn_select_all.rs`).
@@ -55,6 +55,7 @@ fn is_excluded_transport_consumer(reservation: &MemoryReservation) -> bool {
 pub struct WorkMemMemoryPool {
     pool: RwLock<GreedyMemoryPool>,
     limit: AtomicUsize,
+    spill_to_disk: AtomicBool,
 }
 
 impl WorkMemMemoryPool {
@@ -62,7 +63,14 @@ impl WorkMemMemoryPool {
         Self {
             pool: RwLock::new(GreedyMemoryPool::new(limit)),
             limit: AtomicUsize::new(limit),
+            spill_to_disk: AtomicBool::new(false),
         }
+    }
+
+    /// Record whether `paradedb.spill_to_disk` is enabled for the paired `RuntimeEnv` so
+    /// `try_grow` errors do not tell the user to enable a setting that is already on.
+    pub fn set_spill_to_disk(&self, enabled: bool) {
+        self.spill_to_disk.store(enabled, Ordering::Relaxed);
     }
 
     /// Resize the pool budget after an MPP worker stage plan has been decoded.
@@ -128,10 +136,16 @@ impl MemoryPool for WorkMemMemoryPool {
             return Ok(());
         }
         let limit = self.limit.load(Ordering::Relaxed);
+        let spill_to_disk = self.spill_to_disk.load(Ordering::Relaxed);
         self.pool.read().try_grow(reservation, additional).map_err(|_| {
-            DataFusionError::ResourcesExhausted(format!(
-                "query exceeded the work_mem limit of {limit} bytes; raise work_mem or enable paradedb.spill_to_disk to run it",
-            ))
+            let msg = if spill_to_disk {
+                format!("query exceeded the work_mem limit of {limit} bytes; raise work_mem to run it")
+            } else {
+                format!(
+                    "query exceeded the work_mem limit of {limit} bytes; raise work_mem or enable paradedb.spill_to_disk to run it"
+                )
+            };
+            DataFusionError::ResourcesExhausted(msg)
         })
     }
 
@@ -179,7 +193,7 @@ pub fn create_memory_pool(
     plan: &Arc<dyn ExecutionPlan>,
     work_mem: usize,
     hash_mem_multiplier: f64,
-) -> Arc<dyn MemoryPool> {
+) -> Arc<WorkMemMemoryPool> {
     Arc::new(WorkMemMemoryPool::new(estimate_plan_memory(
         plan,
         work_mem,
@@ -193,11 +207,12 @@ pub fn create_memory_pool(
 /// through Postgres's `BufFile`, so files respect `temp_file_limit`/`temp_tablespaces`
 /// and are cleaned up with the transaction.
 pub fn build_runtime_env(
-    memory_pool: Arc<dyn MemoryPool>,
+    memory_pool: Arc<WorkMemMemoryPool>,
     on_spill: SpillNotify,
 ) -> Arc<RuntimeEnv> {
     let spill_to_disk =
         crate::postgres::customscan::mpp::run_on_main_thread(|_| gucs::spill_to_disk());
+    memory_pool.set_spill_to_disk(spill_to_disk);
     let disk_manager_mode = if spill_to_disk {
         buffile_disk_manager_mode(on_spill)
     } else {
@@ -205,7 +220,7 @@ pub fn build_runtime_env(
     };
     Arc::new(
         RuntimeEnvBuilder::new()
-            .with_memory_pool(memory_pool)
+            .with_memory_pool(memory_pool as Arc<dyn MemoryPool>)
             .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(disk_manager_mode))
             .build()
             .expect("Failed to create RuntimeEnv"),
@@ -227,6 +242,22 @@ mod tests {
             .expect_err("over budget must return an error, not panic");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
         assert!(err.to_string().contains("work_mem"));
+        assert!(err.to_string().contains("enable paradedb.spill_to_disk"));
+    }
+
+    #[test]
+    fn try_grow_omits_enable_spill_guidance_when_already_enabled() {
+        let pool = Arc::new(WorkMemMemoryPool::new(1024));
+        pool.set_spill_to_disk(true);
+        let pool_dyn: Arc<dyn MemoryPool> = pool;
+        let res = MemoryConsumer::new("test").register(&pool_dyn);
+        let err = res
+            .try_grow(4096)
+            .expect_err("over budget must return an error, not panic");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("raise work_mem"));
+        assert!(!msg.contains("enable paradedb.spill_to_disk"));
     }
 
     #[test]

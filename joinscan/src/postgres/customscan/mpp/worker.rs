@@ -26,7 +26,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionContext;
 use datafusion_distributed::grpc::{
@@ -493,10 +492,7 @@ fn build_mpp_worker(
         // `request.plan`, so start the stage pool with `work_mem` and resize it from the decoded
         // stage plan in `with_distributed_worker_plan_rewrite_handler`.
         let stage_pool = Arc::new(WorkMemMemoryPool::new(work_mem_bytes));
-        let runtime_env = build_runtime_env(
-            Arc::clone(&stage_pool) as Arc<dyn MemoryPool>,
-            Arc::clone(&on_spill),
-        );
+        let runtime_env = build_runtime_env(Arc::clone(&stage_pool), Arc::clone(&on_spill));
         async move {
             Ok(ctx
                 .builder
