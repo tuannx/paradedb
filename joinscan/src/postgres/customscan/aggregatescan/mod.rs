@@ -67,7 +67,7 @@ use crate::postgres::customscan::mpp::worker::{
 };
 
 use crate::PARAMETERIZED_SELECTIVITY;
-use crate::api::{MvccVisibility, SortDirection};
+use crate::api::{AggVisibility, MvccVisibility, SortDirection};
 use crate::gucs;
 use crate::postgres::customscan::joinscan::build::{JoinLevelExpr, RelNode};
 use crate::postgres::customscan::joinscan::vector_explain;
@@ -122,6 +122,7 @@ use crate::postgres::customscan::{
 use crate::postgres::datetime::PostgresDateTime;
 use crate::postgres::pdb_owned_value::PdbOwnedValue;
 use crate::postgres::pgstat::count_index_scan;
+use crate::postgres::planner_warnings::{WarningText, report_warning_text};
 use crate::postgres::serializable::predicate_lock_read_oid;
 use crate::postgres::types::{TantivyValue, is_datetime_type};
 use crate::postgres::utils::{ExprContextGuard, add_vars_to_tlist};
@@ -129,7 +130,7 @@ use crate::postgres::{lookup_paradedb_index, rel_get_paradedb_index};
 use crate::query::SearchQueryInput;
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
-use pgrx::{PgList, PgMemoryContexts, PgTupleDesc, pg_sys};
+use pgrx::{PgList, PgLogLevel, PgMemoryContexts, PgTupleDesc, pg_sys};
 use std::ffi::CStr;
 
 use super::joinscan::build::FunctionRti;
@@ -159,7 +160,7 @@ pub fn aggregation_results_iter(
     let query = aggregate_clause.query().clone();
 
     let bucket_limit: u32 = gucs::max_term_agg_buckets() as u32;
-    let visibility = aggregate_clause.visibility();
+    let visibility = aggregate_clause.visibility_at_execution(state.csstate.ss.ps.state);
     let grouping_fields: Vec<String> = aggregate_clause
         .grouping_columns()
         .into_iter()
@@ -455,9 +456,9 @@ enum AggregateDeclineReason {
     JoinPredicate(datafusion_build::PathPredicateDeclineReason),
     DistinctOn,
     NondeterministicCollation,
-    /// Errors carrying a free-form message (parse-tree extraction, target-list
-    /// extraction, fast-field population) — the underlying helper already
-    /// produces a contextual string.
+    TargetList(CustomScanBuildError),
+    /// Errors carrying a free-form message (parse-tree extraction, fast-field
+    /// population). The underlying helper already produces a contextual string.
     Other(String),
 }
 
@@ -477,8 +478,9 @@ impl RequiredPdbFunc {
 }
 
 impl AggregateDeclineReason {
-    fn detail(&self) -> std::borrow::Cow<'static, str> {
-        match self {
+    fn text(&self, wrap: impl Fn(&str) -> String) -> WarningText {
+        let detail: std::borrow::Cow<'static, str> = match self {
+            Self::TargetList(error) => return error.text(wrap),
             Self::NotAllParadeDb => "all tables in the join must have ParadeDB indexes".into(),
             Self::JoinPredicate(reason) => reason.detail().into(),
             Self::DistinctOn => "DISTINCT ON is not supported".into(),
@@ -486,18 +488,18 @@ impl AggregateDeclineReason {
                 "DISTINCT on a nondeterministic collation is not supported".into()
             }
             Self::Other(msg) => msg.clone().into(),
-        }
+        };
+        wrap(&detail).into()
     }
 
     fn emit(&self, alias: String) {
-        AggregateScan::add_planner_warning(
-            format!("Aggregate Scan (DataFusion) not used: {}", self.detail()),
-            alias,
-        );
+        let text = self.text(|detail| format!("Aggregate Scan (DataFusion) not used: {detail}"));
+        AggregateScan::add_planner_warning(text, alias);
     }
 
     fn emit_error(&self, func: RequiredPdbFunc) {
-        pgrx::error!("Cannot execute {}: {}", func.as_str(), self.detail());
+        let text = self.text(|detail| format!("Cannot execute {}: {detail}", func.as_str()));
+        report_warning_text(&text, PgLogLevel::ERROR);
     }
 }
 
@@ -1714,7 +1716,8 @@ impl AggregateScan {
 
                 vec![custom_path]
             }
-            Err(CustomScanBuildError::Incompatible(e)) => {
+            Err(CustomScanBuildError::NotInteresting) => Vec::new(),
+            Err(error) => {
                 if ungrouped_pdb_agg {
                     pgrx::error!(
                         "Cannot execute pdb.agg: the DataFusion backend cannot run this spec, \
@@ -1723,20 +1726,26 @@ impl AggregateScan {
                          one value"
                     );
                 } else if has_paradedb_agg {
-                    pgrx::error!("Cannot execute pdb.agg: {}", e);
+                    let text = error.text(|reason| format!("Cannot execute pdb.agg: {reason}"));
+                    report_warning_text(&text, PgLogLevel::ERROR);
                 } else if gucs::enable_aggregate_custom_scan()
                     && gucs::planner_warnings() != gucs::PlannerWarnings::Off
                 {
-                    let warning_msg = format!(
-                        "Aggregate Scan not used: {}. \
-                         To disable this warning: SET paradedb.planner_warnings = 'off'",
-                        e,
-                    );
-                    Self::add_planner_warning(warning_msg, _table.name().to_string());
+                    let text = error.text(|reason| match error {
+                        // Turning the warning off fixes nothing, so a field without columnar
+                        // storage gets its remedy in the HINT, or no remedy.
+                        CustomScanBuildError::NotColumnar(_) => {
+                            format!("Aggregate Scan not used: {reason}")
+                        }
+                        _ => format!(
+                            "Aggregate Scan not used: {reason}. \
+                             To disable this warning: SET paradedb.planner_warnings = 'off'"
+                        ),
+                    });
+                    Self::add_planner_warning(text, _table.name().to_string());
                 }
                 Vec::new()
             }
-            Err(CustomScanBuildError::NotInteresting) => Vec::new(),
         }
     }
 
@@ -2005,7 +2014,7 @@ impl AggregateScan {
                         false,
                     )
                 }
-                .map_err(|e| warn(AggregateDeclineReason::Other(e)))?;
+                .map_err(|e| warn(AggregateDeclineReason::TargetList(e)))?;
                 (extracted_target, None)
             }
         };
@@ -2030,9 +2039,11 @@ impl AggregateScan {
         .map_err(|e| warn(AggregateDeclineReason::Other(e)))?;
 
         // `pdb.agg()` decides the visibility check for the whole query, so every
-        // source scans under the one resolved mode.
-        let visibility =
-            MvccVisibility::resolve_shared(targetlist.pdb_agg_requests().map(|r| r.visibility));
+        // source scans under the one resolved mode. This is the mode of the settings
+        // known here: `resolve_visibility` sets the one each execution has.
+        let visibility = AggVisibility::shared_when_planned(
+            targetlist.pdb_agg_requests().map(|r| &r.visibility),
+        );
         for source in plan.sources_mut() {
             source.scan_info.mvcc_visibility = visibility;
         }
@@ -2356,6 +2367,7 @@ impl AggregateScan {
                     .datafusion_state
                     .as_mut()
                     .expect("DataFusion state must be initialized");
+                Self::resolve_visibility(df_state, estate);
                 Self::resolve_threshold_visibility(df_state);
                 Self::build_agg_physical_plan(
                     df_state,
@@ -2548,6 +2560,20 @@ impl AggregateScan {
 }
 
 impl AggregateScan {
+    /// Sets on the sources the visibility of this execution. Planning only knew
+    /// the settings that are not query parameters.
+    fn resolve_visibility(
+        df_state: &mut scan_state::DataFusionAggState,
+        estate: *mut pg_sys::EState,
+    ) {
+        let requests = df_state.targetlist.pdb_agg_requests();
+        let visibility =
+            AggVisibility::shared_at_execution(requests.map(|r| &r.visibility), estate);
+        for source in df_state.plan.sources_mut() {
+            source.scan_info.mvcc_visibility = visibility;
+        }
+    }
+
     /// Settle a `threshold` visibility for the whole query before the providers
     /// are built, so every source scans under the same decision. Resolved per
     /// execution, like the Tantivy backend, because the row estimate can move
